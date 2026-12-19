@@ -436,6 +436,24 @@ impl InProcessCore {
             .map_err(|_| CoreError::Other("the core panicked".into()))
     }
 
+    /// Ask the running core to time a request through a single node.
+    pub async fn delay(&self, node: &str, url: &str) -> Result<u64> {
+        let path = format!(
+            "/proxies/{}/delay?timeout=5000&url={}",
+            path_segment(node),
+            path_segment(url)
+        );
+        self.control("test proxy delay", move |controller| {
+            Box::pin(async move {
+                let reply = controller.get::<serde_json::Value>(&path).await?;
+                reply["delay"]
+                    .as_u64()
+                    .ok_or_else(|| CoreError::other("没有延迟结果"))
+            })
+        })
+        .await
+    }
+
     async fn control<T: Send + 'static>(
         &self,
         action: &'static str,

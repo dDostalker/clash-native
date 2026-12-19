@@ -47,7 +47,8 @@ pub fn parse_update_interval(header: &str) -> Option<Duration> {
         .trim()
         .parse::<u64>()
         .ok()
-        .map(|hours| Duration::from_secs(hours * 3600))
+        .and_then(|hours| hours.checked_mul(3600))
+        .map(Duration::from_secs)
 }
 
 /// The file name of a `content-disposition` header, preferring the RFC 5987
