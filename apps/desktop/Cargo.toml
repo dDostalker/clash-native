@@ -8,3 +8,17 @@ publish = false
 
 [dependencies]
 rune = { workspace = true }
+core-clash.workspace = true
+core-model.workspace = true
+profile-engine.workspace = true
+tokio.workspace = true
+tempfile.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+hyper-rustls.workspace = true
+rustls.workspace = true
+serde_yaml.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true

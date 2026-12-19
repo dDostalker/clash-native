@@ -54,6 +54,11 @@ tracing-subscriber = { version = "0.3", features = [
 ] }
 # The memory the process holds, for leak checks.
 memory-stats = "1"
+# Desktop application dependencies, kept in the workspace catalog.
+tempfile = "3"
+dirs = "6"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "webpki-tokio", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 
 # clash-lib only builds against these forks. A `[patch]` in a dependency's
 # workspace does not reach its dependents, so it is repeated here at the same
