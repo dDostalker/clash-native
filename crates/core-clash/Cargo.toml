@@ -1,0 +1,57 @@
+[package]
+name = "core-clash"
+description = "The only crate that links clash-lib: runs the core in-process and drives it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+# clash-bin's `standard` set, minus the MCP server and the embedded web
+# dashboard this UI does not use.
+default = ["standard"]
+standard = [
+    "shadowsocks",
+    "tuic",
+    "ssh",
+    "shadowquic",
+    "wireguard",
+    "tun",
+    "tproxy",
+    "redir",
+]
+shadowsocks = ["clash-lib/shadowsocks"]
+tuic = ["clash-lib/tuic"]
+ssh = ["clash-lib/ssh"]
+shadowquic = ["clash-lib/shadowquic"]
+wireguard = ["clash-lib/wireguard"]
+tailscale = ["clash-lib/tailscale"]
+onion = ["clash-lib/onion"]
+tun = ["clash-lib/tun"]
+tproxy = ["clash-lib/tproxy"]
+redir = ["clash-lib/redir"]
+
+[dependencies]
+core-model = { workspace = true }
+profile-engine = { workspace = true }
+clash-lib = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+tokio-tungstenite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-log = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+memory-stats = { workspace = true }

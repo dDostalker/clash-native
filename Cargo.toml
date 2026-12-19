@@ -1,0 +1,64 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+
+[workspace.dependencies]
+core-model = { path = "crates/core-model" }
+core-clash = { path = "crates/core-clash" }
+profile-engine = { path = "crates/profile-engine" }
+
+# Not published on crates.io (the `clash-rs` name there is a 0.0.0 placeholder),
+# so the core is a git dependency: this project's fork of clash-rs, pinned to
+# the commit this workspace is validated against. The fork carries two commits
+# on top of oxi-proxy/clash-rs, on its `clash-native` branch: a host can
+# reload a running core without the controller, and can protect the sockets
+# the core sends with (Android's `VpnService.protect`). Protocol features are
+# forwarded from `core-clash`.
+clash-lib = { git = "https://github.com/dDostalker/clash-rs.git", rev = "129fa463b2d2fec31fab2cdd0b7e56412667f5f9", default-features = false, features = [
+    "zero_copy",
+] }
+
+# The UI framework. It is a pre-release that asks to be pinned ("pin a rev of
+# dev; dev is never rewritten"): this is the rev the workspace is validated
+# against. It pins the same toolchain as the core (1.99.1), needs no `[patch]`
+# of its own, and shares no TLS stack with clash-lib.
+rune = { git = "https://github.com/anomalyco/rune", rev = "a3f59f27fcbab51ac90881cbfa0648a8ed6c0d23" }
+
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+hyper = { version = "1", features = ["http1", "client"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+futures = "0.3"
+tokio-tungstenite = "0.30"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The YAML library clash-lib parses configs with, under its own package name.
+serde_yaml = { package = "yaml_serde", version = "0.10" }
+regex = "1"
+chrono = { version = "0.4" }
+thiserror = "2"
+tracing = "0.1"
+tracing-log = "0.2"
+tracing-subscriber = { version = "0.3", features = [
+    "env-filter",
+    "registry",
+    "std",
+    "tracing-log",
+] }
+# The memory the process holds, for leak checks.
+memory-stats = "1"
+
+# clash-lib only builds against these forks. A `[patch]` in a dependency's
+# workspace does not reach its dependents, so it is repeated here at the same
+# commits as clash-rs's Cargo.lock.
+[patch.crates-io]
+rustls = { git = "https://github.com/oxi-proxy/rustls.git", rev = "194ced9447541db91eccf7d87eb50825f1648196" }
+tokio-rustls = { git = "https://github.com/oxi-proxy/tokio-rustls.git", rev = "b26e3e2b7a0161d505fd12d6e545b16463f1a45f" }
+libyaml-rs = { git = "https://github.com/oxi-proxy/libyaml-rs.git", rev = "957b6b9749b1d0c713663aa21d50ed9c19272740" }

@@ -1,0 +1,11 @@
+[package]
+name = "core-model"
+description = "Core-facing data model: the controller contract, config IR and telemetry snapshots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }

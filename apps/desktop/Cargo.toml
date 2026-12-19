@@ -1,0 +1,10 @@
+[package]
+name = "clash-native-desktop"
+description = "Desktop app (macOS / Windows / Linux): GUI, --daemon and --install-service roles"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+rune = { workspace = true }

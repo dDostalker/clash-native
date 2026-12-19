@@ -1,0 +1,6 @@
+# clash-lib's own build settings do not reach its dependents, so the ones its
+# source needs are repeated here.
+[env]
+# clash-lib is written against `#![feature(..)]` gates but released on stable
+# Rust; this is what lets stable rustc compile it, as in clash-rs's CI.
+RUSTC_BOOTSTRAP = { value = "1" }

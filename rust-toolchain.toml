@@ -1,0 +1,5 @@
+[toolchain]
+# The pin clash-rs builds with. Its note: Rust 1.100's build-dir layout passes
+# one `-L` per dependency, which overflows the Windows 32K command-line limit
+# on a dependency graph this large.
+channel = "1.99.1"
