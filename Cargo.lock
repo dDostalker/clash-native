@@ -1286,7 +1286,21 @@ dependencies = [
 name = "clash-native-desktop"
 version = "0.1.0"
 dependencies = [
+ "core-clash",
+ "core-model",
+ "dirs 6.0.0",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "profile-engine",
  "rune",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -3493,6 +3507,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
+ "webpki-roots",
 ]
 
 [[package]]
