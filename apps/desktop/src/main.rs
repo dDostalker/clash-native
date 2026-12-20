@@ -2,7 +2,11 @@
 #![forbid(unsafe_code)]
 
 mod import;
+mod kernel;
+mod latency;
 mod network;
+mod preferences;
+use preferences::Preferences;
 mod saved;
 use core_clash::InProcessCore;
 use core_model::{CoreController, CoreEvent, CoreState, Mode, ProfileRef};
@@ -13,10 +17,14 @@ use std::sync::mpsc;
 
 #[derive(Clone)]
 enum Command {
+    Preferences(Preferences),
+    Tool(core_clash::tools::Tool),
+    Patch(Option<std::path::PathBuf>),
     Start,
     Stop,
     Restart,
-    Import(String),
+    Preview(String),
+    Import(String, Option<std::sync::Arc<core_model::EffectiveConfig>>),
     Reset,
     Mode(Mode),
     DesktopProxy(bool),
@@ -27,8 +35,10 @@ enum Command {
     Forget(usize),
     Choose(usize),
     Select(String, String),
-    Delay(String),
+    Delay(Vec<String>, String, tokio::sync::watch::Receiver<()>),
     Refresh,
+    CloseConnection(String),
+    CloseAllConnections,
     Quit,
 }
 
@@ -41,23 +51,39 @@ struct State {
     active: Option<usize>,
     confirm: Option<usize>,
     group: Option<String>,
-    delays: std::collections::HashMap<String, String>,
+    latency: latency::Measurements,
+    speed: view::SpeedControls,
     mode: Option<Mode>,
     system_proxy: bool,
     tun: bool,
-    period: Option<u8>,
-    dark: Option<bool>,
+    prefs: Preferences,
+    port_input: rune::TextEdit,
+    settings: view::SettingsState,
     history: std::collections::VecDeque<(std::time::Instant, core_model::Traffic)>,
     snapshot: Option<core_model::TelemetrySnapshot>,
+    log_filter: Option<core_model::LogLevel>,
     logs: std::collections::VecDeque<core_model::LogEntry>,
     proxy_error: bool,
     proxies: Vec<core_model::ProxyEntry>,
     input: rune::TextEdit,
+    other_input: rune::TextEdit,
+    online: bool,
+    reveal_url: bool,
+    preview: Option<import::Preview>,
     profile: Option<String>,
     commands: Option<mpsc::Sender<Command>>,
     status: CoreState,
     pending: Option<&'static str>,
     error: Option<String>,
+}
+
+impl State {
+    fn set_proxies(&mut self, proxies: core_model::Result<Vec<core_model::ProxyEntry>>) {
+        self.proxy_error = proxies.is_err();
+        self.proxies = proxies.unwrap_or_default();
+        self.proxies.retain(|p| !p.hidden);
+        self.proxies.sort_by(|a, b| a.name.cmp(&b.name));
+    }
 }
 
 fn config(
@@ -103,8 +129,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let builtin = config(dir.path(), 7890)?;
     let mut source = None;
+    let mut patch = None;
     let mut config = builtin.clone();
     let mut initial_error = None;
+    let mut prefs = preferences::path()
+        .and_then(|p| Preferences::load(&p))
+        .unwrap_or_else(|e| {
+            initial_error = Some(e.to_string());
+            Preferences::default()
+        });
     let mut library = saved::path().and_then(|p| saved::Library::load(&p));
     match &library {
         Ok(lib) => {
@@ -123,7 +156,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let names = library.as_ref().map(|lib| lib.names()).unwrap_or_default();
     let active = library.as_ref().ok().and_then(|lib| lib.active());
     let mut persisted = source.is_some();
-    let core = InProcessCore::new(dir.path());
+    let mut selections = library
+        .as_ref()
+        .ok()
+        .and_then(|lib| active.filter(|_| persisted).map(|i| lib.selections(i)))
+        .unwrap_or_default();
+    let core = std::sync::Arc::new(InProcessCore::new(dir.path()));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -141,7 +179,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|i| names.get(i))
         .cloned()
         .unwrap_or_else(|| config.source.name.clone());
+    let mut profile_dns = kernel::profile_dns(&config, None);
     ui.update(move |s, _| {
+        s.settings.profile_dns = profile_dns;
+        s.prefs = prefs;
+        s.settings.sync(prefs);
+        s.port_input = rune::TextEdit::new(prefs.port.to_string());
         s.commands = Some(sender);
         s.profile = Some(initial_name);
         s.saved = persisted;
@@ -165,6 +208,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     s.snapshot = None;
                     s.history.clear();
                     s.proxies.clear();
+                    s.settings.clear_runtime();
+                    s.speed.reset_nodes();
+                    s.latency.reset();
                 }
             });
         }
@@ -189,7 +235,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         CoreEvent::Log(entry) => {
             let entry = entry.clone();
             events.update(move |s, _| {
-                if s.logs.len() >= 200 {
+                if s.logs.len() >= s.prefs.capacity {
                     s.logs.pop_back();
                 }
                 s.logs.push_front(entry);
@@ -219,7 +265,123 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if matches!(command, Command::Quit) {
                 break;
             }
-            let mut measurement = None;
+            if let Command::Patch(path) = command {
+                let result = (|| -> core_model::Result<_> {
+                    if core.state() != CoreState::Stopped || desktop.active() {
+                        return Err(core_model::CoreError::other("请先停止内核并关闭系统代理"));
+                    }
+                    let next = path.as_deref().map(kernel::patch).transpose()?;
+                    network::overlay(&config, false, prefs.mode, prefs, next.as_ref())?;
+                    patch = next;
+                    profile_dns = kernel::profile_dns(&config, patch.as_ref());
+                    Ok(path.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())))
+                })();
+                ui.update(move |s, _| {
+                    s.pending = None;
+                    match result {
+                        Ok(name) => {
+                            s.settings.patch = name;
+                            s.settings.profile_dns = profile_dns;
+                        }
+                        Err(e) => s.error = Some(e.to_string()),
+                    }
+                });
+                continue;
+            }
+            if let Command::Tool(tool) = command {
+                let refresh = matches!(tool, core_clash::tools::Tool::Update { rules: false, .. });
+                let reply = runtime.block_on(core.tool(tool));
+                let proxies = if refresh && reply.is_ok() {
+                    Some(runtime.block_on(core.proxies()))
+                } else {
+                    None
+                };
+                ui.update(move |s, _| {
+                    s.pending = None;
+                    if !s.status.is_running() {
+                        return;
+                    }
+                    if let Some(proxies) = proxies {
+                        s.set_proxies(proxies);
+                        s.latency.reset();
+                        s.speed.reset_nodes();
+                    }
+                    match reply {
+                        Ok(output) => s.settings.receive(output),
+                        Err(error) => s.error = Some(error.to_string()),
+                    }
+                });
+                continue;
+            }
+            if let Command::Preferences(next) = command {
+                let locked = core.state() != CoreState::Stopped || desktop.active();
+                let changed = prefs.port != next.port
+                    || prefs.level != next.level
+                    || prefs.kernel != next.kernel;
+                let result = if locked && changed {
+                    Err(core_model::CoreError::other("请先停止内核并关闭系统代理"))
+                } else {
+                    let check = if changed {
+                        network::overlay(&config, false, next.mode, next, patch.as_ref())
+                            .map(|_| ())
+                    } else {
+                        Ok(())
+                    };
+                    check
+                        .and_then(|_| preferences::path())
+                        .and_then(|path| next.save(&path))
+                };
+                if result.is_ok() {
+                    prefs = next;
+                }
+                ui.update(move |s, _| {
+                    s.pending = None;
+                    if let Err(e) = result {
+                        s.error = Some(format!("保存设置失败 · {e}"));
+                        return;
+                    }
+                    if s.prefs.port != next.port {
+                        s.port_input = rune::TextEdit::new(next.port.to_string());
+                    }
+                    s.settings.update_ports(s.prefs, next);
+                    if s.prefs.probe != next.probe {
+                        s.speed.custom = None;
+                    }
+                    if s.prefs.probe != next.probe
+                        || s.prefs.rounds != next.rounds
+                        || s.prefs.timeout_secs != next.timeout_secs
+                    {
+                        s.latency.reset();
+                        s.speed.reset_filter();
+                    }
+                    s.logs.truncate(next.capacity);
+                    s.prefs = next;
+                });
+                continue;
+            }
+            if let Command::Preview(input) = command {
+                let result = runtime.block_on(import::Preview::read(input, dir.path()));
+                ui.update(move |s, _| {
+                    s.pending = None;
+                    s.preview = None;
+                    match result {
+                        Ok(preview) => s.preview = Some(preview),
+                        Err(error) => s.error = Some(error.to_string()),
+                    }
+                });
+                continue;
+            }
+            if let Command::Delay(nodes, url, cancel) = command {
+                runtime.spawn(latency::measure(
+                    core.clone(),
+                    ui.clone(),
+                    prefs,
+                    url,
+                    nodes,
+                    cancel,
+                ));
+                continue;
+            }
             let result: core_model::Result<()> = runtime.block_on(async {
                 match &command {
                     Command::Save => {
@@ -227,7 +389,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             library
                                 .as_mut()
                                 .map_err(|e| core_model::CoreError::other(e))?
-                                .save(&saved::path()?, src, &config)?;
+                                .save_with(&saved::path()?, src, &config, &selections)?;
                             persisted = true;
                         }
                         return Ok(());
@@ -243,22 +405,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         return Ok(());
                     }
-                    Command::Delay(node) => {
-                        let value = core
-                            .delay(node, "https://www.gstatic.com/generate_204")
-                            .await
-                            .map(|ms| format!("{ms} ms"))
-                            .unwrap_or_else(|_| "失败".into());
-                        measurement = Some((node.clone(), value));
+                    Command::CloseConnection(id) => core.close_connection(id).await?,
+                    Command::CloseAllConnections => core.close_all_connections().await?,
+                    Command::Select(group, node) => {
+                        core.select(group, node).await?;
+                        selections.insert(group.clone(), node.clone());
                         return Ok(());
                     }
-                    Command::Select(group, node) => core.select(group, node).await?,
                     _ => {}
                 }
                 if let Command::DesktopProxy(enable) = command {
                     if enable {
                         core.version().await?;
-                        desktop.enable()?;
+                        desktop.enable(prefs.port)?;
                     } else {
                         desktop.restore()?;
                     }
@@ -268,7 +427,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if enable {
                         network::check_tun()?;
                     }
-                    let next = network::overlay(&config, enable, core.mode().await?)?;
+                    let next = network::overlay(
+                        &config,
+                        enable,
+                        core.mode().await?,
+                        prefs,
+                        patch.as_ref(),
+                    )?;
                     core.reload(next).await?;
                     tun = enable;
                     return Ok(());
@@ -286,7 +451,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         chosen_source = Some(src);
                         Some(cfg)
                     }
-                    Command::Import(input) => Some(import::load(input, dir.path(), 7890).await?),
+                    Command::Import(input, preview) => Some(match preview {
+                        Some(config) => (**config).clone(),
+                        None => import::load(input, dir.path(), 7890).await?,
+                    }),
                     Command::Reset => Some(builtin.clone()),
                     Command::Update => Some(
                         import::load(
@@ -301,17 +469,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => None,
                 };
                 if let Some(next) = next {
-                    if core.state().is_running() {
-                        core.reload(network::overlay(&next, tun, core.mode().await?)?)
-                            .await
-                            .map_err(|_| {
-                                core_model::CoreError::Other("应用失败，请检查配置".into())
-                            })?;
+                    let keep_patch = matches!(command, Command::Update);
+                    let running = core.state().is_running();
+                    let mode = if running {
+                        core.mode().await?
+                    } else {
+                        prefs.mode
+                    };
+                    let runtime_config = network::overlay(
+                        &next,
+                        tun,
+                        mode,
+                        prefs,
+                        if keep_patch { patch.as_ref() } else { None },
+                    )?;
+                    if running {
+                        core.reload(runtime_config).await.map_err(|_| {
+                            core_model::CoreError::Other("应用失败，请检查配置".into())
+                        })?;
+                    }
+                    if !keep_patch {
+                        patch = None;
                     }
                     config = next;
+                    profile_dns = kernel::profile_dns(&config, patch.as_ref());
                     match &command {
                         Command::Choose(i) => {
                             source = chosen_source;
+                            selections = library.as_ref().unwrap().selections(*i);
                             persisted = false;
                             library
                                 .as_mut()
@@ -319,12 +504,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .choose(&saved::path()?, Some(*i))?;
                             persisted = true;
                         }
-                        Command::Import(input) => {
+                        Command::Import(input, _) => {
                             source = Some(input.trim().to_owned());
+                            selections = library
+                                .as_ref()
+                                .map(|lib| lib.for_source(input.trim()))
+                                .unwrap_or_default();
                             persisted = false;
                         }
                         Command::Reset => {
                             source = None;
+                            selections.clear();
                             persisted = false;
                             if let Ok(lib) = &mut library {
                                 lib.choose(&saved::path()?, None)?;
@@ -348,18 +538,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         tun = false;
                     }
                     Command::Restart => {
-                        let next = network::overlay(&config, tun, core.mode().await?)?;
+                        let next = network::overlay(
+                            &config,
+                            tun,
+                            core.mode().await?,
+                            prefs,
+                            patch.as_ref(),
+                        )?;
                         let restore_proxy = desktop.active();
                         desktop.restore()?;
                         core.stop().await?;
                         core.start(next).await?;
                         if restore_proxy {
-                            desktop.enable()?;
+                            desktop.enable(prefs.port)?;
                         }
                     }
                     Command::Start => {
-                        core.start(network::overlay(&config, false, Mode::Rule)?)
-                            .await?
+                        core.start(network::overlay(
+                            &config,
+                            false,
+                            prefs.mode,
+                            prefs,
+                            patch.as_ref(),
+                        )?)
+                        .await?
                     }
                     _ => {}
                 }
@@ -372,6 +574,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
+            let mut selection_error = None;
+            if persisted && result.is_ok() && matches!(command, Command::Select(..)) {
+                if let Ok(lib) = &mut library {
+                    if let Err(e) = saved::path().and_then(|path| lib.remember(&path, &selections))
+                    {
+                        selection_error = Some(format!("节点已切换，保存失败 · {e}"));
+                    }
+                }
+            }
             let proxies = if status.is_running()
                 && result.is_ok()
                 && matches!(
@@ -382,11 +593,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         | Command::Restart
                         | Command::Reset
                         | Command::Choose(_)
-                        | Command::Import(_)
+                        | Command::Import(..)
                         | Command::Update
                         | Command::Tun(_)
                 ) {
-                Some(runtime.block_on(core.proxies()))
+                Some(runtime.block_on(async {
+                    let mut entries = core.proxies().await?;
+                    if !matches!(command, Command::Select(..) | Command::Refresh) {
+                        for entry in &mut entries {
+                            let Some(node) = selections.get(&entry.name) else {
+                                continue;
+                            };
+                            if entry.kind.eq_ignore_ascii_case("selector")
+                                && entry.all.contains(node)
+                                && entry.now.as_ref() != Some(node)
+                            {
+                                match core.select(&entry.name, node).await {
+                                    Ok(()) => entry.now = Some(node.clone()),
+                                    Err(_) => {
+                                        selection_error =
+                                            Some(format!("未能恢复 {} 的节点", entry.name))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok::<_, core_model::CoreError>(entries)
+                }))
+            } else {
+                None
+            };
+            let connections = if status.is_running()
+                && result.is_ok()
+                && matches!(
+                    command,
+                    Command::CloseConnection(_) | Command::CloseAllConnections
+                ) {
+                Some(runtime.block_on(core.connections()))
             } else {
                 None
             };
@@ -398,32 +641,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .cloned()
                     .unwrap_or_else(|| config.source.name.clone())
             } else {
-                config.source.name.clone()
+                source
+                    .as_deref()
+                    .map(saved::display_name)
+                    .unwrap_or_else(|| config.source.name.clone())
             };
             let imported = source.is_some();
+            let has_patch = patch.is_some();
             let clear = result.is_ok()
                 && matches!(
                     command,
-                    Command::Choose(_) | Command::Import(_) | Command::Reset | Command::Update
+                    Command::Choose(_) | Command::Import(..) | Command::Reset | Command::Update
                 );
             ui.update(move |s, _| {
                 if let Some(proxies) = proxies {
-                    s.proxy_error = proxies.is_err();
-                    s.proxies = proxies.unwrap_or_default();
-                    s.proxies.retain(|p| !p.hidden);
-                    s.proxies.sort_by(|a, b| a.name.cmp(&b.name));
+                    s.set_proxies(proxies);
+                }
+                if let Some(connections) = connections {
+                    if let (Some(snapshot), Ok(connections)) = (&mut s.snapshot, connections) {
+                        snapshot.connections = connections;
+                    }
                 }
                 s.saved = persisted;
                 s.names = names;
                 s.active = active;
                 s.confirm = None;
                 s.imported = imported;
-                if clear {
-                    s.delays.clear();
-                    s.group = None;
+                s.settings.profile_dns = profile_dns;
+                if !has_patch {
+                    s.settings.patch = None;
                 }
-                if let Some((node, value)) = measurement {
-                    s.delays.insert(node, value);
+                if clear {
+                    s.latency.reset();
+                    s.speed.reset_nodes();
+                    s.group = None;
+                    s.settings.clear_runtime();
                 }
                 s.system_proxy = system_proxy;
                 s.tun = tun && status.is_running();
@@ -431,10 +683,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 s.profile = Some(name);
                 if clear {
                     s.input = Default::default();
+                    s.reveal_url = false;
+                    s.preview = None;
                 }
                 s.status = status;
                 s.pending = None;
-                s.error = result.err().map(|e| e.to_string());
+                s.error = result.err().map(|e| e.to_string()).or(selection_error);
             });
         }
         drop(subscription);
@@ -459,7 +713,13 @@ fn builtin_profile_runs_twice() {
         .local_addr()
         .unwrap()
         .port();
-    let config = config(dir.path(), port).unwrap();
+    let prefs = Preferences {
+        port,
+        mode: Mode::Direct,
+        ..Default::default()
+    };
+    let base = config(dir.path(), 7890).unwrap();
+    let config = network::overlay(&base, false, prefs.mode, prefs, None).unwrap();
     core_clash::CoreValidator.validate(&config.yaml).unwrap();
     let core = InProcessCore::new(dir.path());
     tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -467,6 +727,21 @@ fn builtin_profile_runs_twice() {
             core.start(config.clone()).await.unwrap();
             assert_eq!(core.state(), CoreState::Running);
             assert!(core.version().await.is_ok());
+            use core_clash::tools::{Output, Tool};
+            assert!(
+                matches!(core.tool(Tool::Rules).await.unwrap(),Output::Rules(r) if !r.is_empty())
+            );
+            assert!(matches!(
+                core.tool(Tool::Providers).await.unwrap(),
+                Output::Providers(_)
+            ));
+            assert!(matches!(
+                core.tool(Tool::Flows).await.unwrap(),
+                Output::Flows(_)
+            ));
+            core.tool(Tool::FlushDns).await.unwrap();
+            assert!(core.tool(Tool::FlushFakeIp).await.is_err());
+            assert_eq!(core.mode().await.unwrap(), prefs.mode);
             for mode in [Mode::Global, Mode::Direct, Mode::Rule] {
                 core.set_mode(mode).await.unwrap();
                 assert_eq!(core.mode().await.unwrap(), mode);

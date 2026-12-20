@@ -1,3 +1,4 @@
+mod logs;
 mod traffic;
 use super::{Command, State};
 use rune::{
@@ -10,6 +11,7 @@ pub enum Page {
     #[default]
     Overview,
     Proxies,
+    Speed,
     Profiles,
     Connections,
     Logs,
@@ -35,10 +37,20 @@ glyph!(
     "M3 7h5m4 0h9 M3 17h9m4 0h5 M8 4h4v6H8z M12 14h4v6h-4z"
 );
 mod dashboard;
+mod importer;
 mod proxies;
-const PAGES: [(Page, &str, &Icon); 6] = [
+mod settings;
+pub(crate) use settings::SettingsState;
+mod speed;
+pub(crate) use speed::SpeedControls;
+glyph!(
+    GAUGE,
+    "M4 19a10 10 0 1 1 16 0H4z M12 14l5-6 M6 12h1 M12 6v1 M17 12h1"
+);
+const PAGES: [(Page, &str, &Icon); 7] = [
     (Overview, "仪表盘", &GRID),
     (Proxies, "代理", &ROUTE),
+    (Speed, "节点测速", &GAUGE),
     (Profiles, "订阅", &FILE),
     (Connections, "连接", &WAVE),
     (Logs, "日志", &LOG),
@@ -102,8 +114,32 @@ fn dispatch(s: &mut State, name: &'static str, cmd: &Command) {
     if s.pending.is_some() {
         return;
     }
+    if matches!(cmd, Command::Preview(_) | Command::Import(..)) {
+        let source = super::import::normalize(&s.input.text);
+        if s.online && !source.starts_with("https://") {
+            s.error = Some("请粘贴以 https:// 开头的订阅链接".into());
+            return;
+        }
+        if !s.online && source.contains("://") {
+            s.error = Some("本地文件仅支持路径，请切换到在线订阅后粘贴链接".into());
+            return;
+        }
+        s.reveal_url = false;
+    }
+    if matches!(cmd, Command::Tool(_)) {
+        s.settings.message = None;
+    }
     let command = match cmd {
-        Command::Import(_) => Command::Import(s.input.text.clone()),
+        Command::Preview(_) => Command::Preview(super::import::normalize(&s.input.text)),
+        Command::Import(..) => {
+            let source = super::import::normalize(&s.input.text);
+            let checked = s
+                .preview
+                .as_ref()
+                .filter(|p| p.source == source)
+                .map(|p| p.config.clone());
+            Command::Import(source, checked)
+        }
         other => other.clone(),
     };
     if s.commands
@@ -168,6 +204,7 @@ fn link(name: &'static str, key: &'static str, value: &str, page: Page, t: Theme
         .gap(7.)
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             tx.instant();
+            s.reveal_url = false;
             s.page = page;
         })
         .child(icon(&NEXT, 13.).color(t.text_secondary))
@@ -218,34 +255,8 @@ fn switch(name: &'static str, on: bool, enabled: bool, command: Command, t: Them
 fn heading(name: &str, t: Theme) -> El {
     text(name.to_owned()).font(ui_font(15., 600.)).color(t.text)
 }
-fn profiles(s: &State, t: Theme) -> El {
-    let mut c = section().child(heading("配置路径或 HTTPS 订阅链接", t));
-    if s.pending.is_none() {
-        c = c
-            .child(
-                row()
-                    .w_full()
-                    .h(33.)
-                    .center_y()
-                    .px(12.)
-                    .radius(4.)
-                    .fill(t.bg)
-                    .border(1., t.card_border)
-                    .child(
-                        rune::text_input(&s.input, ui_font(14., 400.))
-                            .w_full()
-                            .key("source")
-                            .label("配置来源")
-                            .color(t.text)
-                            .on_edit(|s: &mut State| &mut s.input),
-                    ),
-            )
-            .child(
-                row()
-                    .gap(10.)
-                    .child(button("导入并应用", Command::Import(String::new()), t)),
-            );
-    }
+fn profiles(s: &State, t: Theme, dark: bool, compact: bool) -> El {
+    let c = importer::render(s, t, dark, compact);
     let mut current = group(t).py(16.).gap(14.).child(
         row()
             .w_full()
@@ -287,7 +298,11 @@ fn profiles(s: &State, t: Theme) -> El {
                 ));
         }
     }
-    let mut pane = col().w_full().gap(16.).child(current);
+    let mut pane = col()
+        .w_full()
+        .gap(16.)
+        .child(group(t).py(18.).child(c))
+        .child(current);
     if !s.names.is_empty() {
         let mut library = group(t).py(14.).gap(10.).child(heading("已保存的配置", t));
         for (i, name) in s.names.iter().enumerate() {
@@ -315,13 +330,13 @@ fn profiles(s: &State, t: Theme) -> El {
         }
         pane = pane.child(library);
     }
-    pane.child(group(t).py(18.).child(c))
+    pane
 }
 fn content(s: &State, t: Theme, dark: bool, compact: bool) -> El {
     let mut list = section();
     match s.page {
         Overview => return dashboard::overview(s, t, dark, compact),
-        Profiles => return profiles(s, t),
+        Profiles => return profiles(s, t, dark, compact),
         Settings => {
             let mut options = row().w_full().gap(10.);
             for (name, value) in [
@@ -337,8 +352,8 @@ fn content(s: &State, t: Theme, dark: bool, compact: bool) -> El {
                     .py(4.)
                     .gap(3.)
                     .border(
-                        if s.dark == value { 2. } else { 1. },
-                        if s.dark == value {
+                        if s.prefs.dark == value { 2. } else { 1. },
+                        if s.prefs.dark == value {
                             blue()
                         } else {
                             t.card_border
@@ -388,66 +403,130 @@ fn content(s: &State, t: Theme, dark: bool, compact: bool) -> El {
                         .key(name)
                         .role("button")
                         .label(name)
-                        .on_press(move |s: &mut State| s.dark = value)
+                        .on_press(move |s: &mut State| settings::change(s, |p| p.dark = value))
                         .child(preview)
                         .child(label(name, 12., t.text)),
                 );
             }
-            return col()
-                .w_full()
-                .gap(22.)
-                .child(
-                    group(t)
-                        .py(16.)
-                        .gap(14.)
-                        .child(heading("外观", t))
-                        .child(options),
-                )
-                .child(
-                    group(t)
-                        .child(setting("应用版本", env!("CARGO_PKG_VERSION"), t))
-                        .child(divider(t))
-                        .child(setting("代理端口", "7890", t)),
-                );
+            return settings::render(s, t, options, compact);
         }
-        Logs => {
-            list = list.child(action("清空日志", t, |s| s.logs.clear()));
-            for l in &s.logs {
-                list = list.child(label(format!("{:?}   {}", l.level, l.payload), 13., t.text));
-            }
-        }
+        Logs => return logs::render(s, t, dark, compact),
         Proxies => return proxies::render(s, t),
+        Speed => return speed::render(s, t, dark, compact),
         Connections => {
+            use core_clash::tools::Tool;
+            if let Some(flows) = &s.settings.flows {
+                list = list.child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.)
+                        .child(action("活动连接", t, |s| s.settings.flows = None))
+                        .child(spacer())
+                        .child(button("刷新排行", Command::Tool(Tool::Flows), t)),
+                );
+                if flows.is_empty() {
+                    return list.child(label("暂无流量记录", 14., t.text_secondary));
+                }
+                for f in flows {
+                    list = list.child(divider(t)).child(
+                        row()
+                            .center_y()
+                            .w_full()
+                            .gap(8.)
+                            .child(
+                                col()
+                                    .w(0.)
+                                    .grow(1.)
+                                    .gap(3.)
+                                    .child(
+                                        label(
+                                            format!("{}:{}", f.dst_host, f.dst_port),
+                                            14.,
+                                            t.text,
+                                        )
+                                        .w_full()
+                                        .elide_middle(),
+                                    )
+                                    .child(
+                                        label(
+                                            format!(
+                                                "{} · 活动 {} · 已关闭 {}",
+                                                f.protocol, f.active_count, f.closed_count
+                                            ),
+                                            14.,
+                                            t.text_secondary,
+                                        )
+                                        .w_full()
+                                        .wrap(),
+                                    ),
+                            )
+                            .child(heading(&bytes(f.bytes_total), t)),
+                    );
+                }
+                return list;
+            }
             let Some(data) = &s.snapshot else {
                 return list.child(label("等待内核上报连接…", 14., t.text_secondary));
             };
+            list = list.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(heading("活动连接", t))
+                    .child(spacer())
+                    .gap(6.)
+                    .child(button("流量排行", Command::Tool(Tool::Flows), t).px(7.))
+                    .child(button("全部断开", Command::CloseAllConnections, t).px(7.)),
+            );
             list = list.child(label(
-                format!("活动连接 · {}", data.connections.connections.len()),
-                15.,
-                t.text,
+                format!("{} 条", data.connections.connections.len()),
+                14.,
+                t.text_secondary,
             ));
             list = list
                 .child(line("累计下载", bytes(data.traffic.download_total), t))
                 .child(line("累计上传", bytes(data.traffic.upload_total), t))
                 .child(divider(t));
             for c in &data.connections.connections {
+                let id = c.id.clone();
                 let host = if c.host.is_empty() {
                     &c.destination_ip
                 } else {
                     &c.host
                 };
-                list = list.child(line(
-                    format!("{host}:{}", c.destination_port),
-                    format!("{} · {}", c.network, c.chain.join(" / ")),
-                    t,
-                ));
+                list = list.child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(12.)
+                        .child(
+                            col()
+                                .grow(1.)
+                                .gap(3.)
+                                .child(label(format!("{host}:{}", c.destination_port), 15., t.text))
+                                .child(label(
+                                    if c.chain.is_empty() {
+                                        format!("{} · {}", c.network, c.rule)
+                                    } else {
+                                        format!("{} · {}", c.network, c.chain.join(" / "))
+                                    },
+                                    14.,
+                                    t.text_secondary,
+                                )),
+                        )
+                        .child(action("断开", t, move |s| {
+                            dispatch(s, "断开连接", &Command::CloseConnection(id.clone()))
+                        })),
+                );
+                list = list.child(divider(t));
             }
         }
     }
     list
 }
 pub fn render(s: &State, cx: &mut Cx<State>) -> El {
-    let dark = s.dark.unwrap_or_else(|| cx.system_dark());
+    let dark = s.prefs.dark.unwrap_or_else(|| cx.system_dark());
     let mut t = tok::theme(dark);
     t.bg = oklch(if dark { 0.245 } else { 0.973 }, 0.003, 260.);
     t.card = oklch(if dark { 0.293 } else { 0.998 }, 0.003, 260.);
@@ -463,7 +542,7 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
     let available = width - sidebar - 1.;
     let compact = available < 492.;
     let header = if height < 480. { 46. } else { 56. };
-    let item_height = (height * 0.082).clamp(34., 48.);
+    let item_height = (height * 0.073).clamp(34., 48.);
     let group_gap = ((height - 360.) / 16.).clamp(4., 16.);
     let mut nav = col()
         .w(sidebar)
@@ -503,6 +582,7 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
             .radius(8.)
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 tx.instant();
+                s.reveal_url = false;
                 s.page = page;
             })
             .child(
@@ -513,6 +593,7 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
                     .radius(6.)
                     .fill(match page {
                         Overview => blue(),
+                        Speed => oklch(0.64, 0.16, 22.),
                         Proxies => oklch(0.64, 0.155, 151.),
                         Profiles => oklch(0.62, 0.169, 296.),
                         Connections => oklch(0.705, 0.145, 224.),
@@ -546,7 +627,7 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
         core_model::CoreState::Reloading => "正在加载",
         core_model::CoreState::Stopping => "停止中",
     };
-    if !narrow && height >= 430. {
+    if !narrow && height >= 480. {
         let indicator = if s.status.is_running() {
             oklch(0.68, 0.16, 150.)
         } else {
@@ -611,7 +692,7 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
         .pb(22.)
         .gap(14.);
     if let Some(err) = &s.error {
-        body = body.child(label(err, 13., oklch(0.64, 0.19, 25.)));
+        body = body.child(label(err, 13., oklch(0.64, 0.19, 25.)).w_full().wrap());
     }
     row()
         .w_full()
@@ -626,18 +707,11 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
                 .h_full()
                 .child(toolbar)
                 .child(body.child(match s.page {
-                    Overview | Profiles | Settings => content(s, t, dark, compact),
-                    Logs if s.logs.is_empty() => empty(
-                        &LOG,
-                        "暂无内核日志",
-                        "运行时产生的日志会显示在这里",
-                        t,
-                        height,
-                    ),
+                    Overview | Profiles | Settings | Speed => content(s, t, dark, compact),
+                    Logs if s.logs.is_empty() => empty(&LOG, "暂无内核日志", t, height),
                     Proxies | Connections if !s.status.is_running() => empty(
                         if s.page == Proxies { &ROUTE } else { &WAVE },
                         "本地代理已停止",
-                        "打开右上角的开关即可查看数据",
                         t,
                         height,
                     ),
@@ -645,7 +719,7 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
                 })),
         )
 }
-fn empty(glyph: &'static Icon, title: &str, hint: &str, t: Theme, height: f32) -> El {
+fn empty(glyph: &'static Icon, title: &str, t: Theme, height: f32) -> El {
     col()
         .w_full()
         .h((height - 115.).max(135.))
@@ -653,5 +727,39 @@ fn empty(glyph: &'static Icon, title: &str, hint: &str, t: Theme, height: f32) -
         .gap(10.)
         .child(icon(glyph, 35.).color(t.text_secondary))
         .child(heading(title, t))
-        .child(label(hint, 13., t.text_secondary))
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_apply_preview_for_matching_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.yaml");
+        std::fs::write(&file, "rules: ['MATCH,DIRECT']").unwrap();
+        let source = file.to_str().unwrap().to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = State {
+            commands: Some(tx),
+            preview: Some(
+                crate::import::Preview::read(source.clone(), dir.path())
+                    .await
+                    .unwrap(),
+            ),
+            ..Default::default()
+        };
+        state.input.text = source;
+        let cmd = Command::Import(String::new(), None);
+        dispatch(&mut state, "应用预览", &cmd);
+        assert!(matches!(rx.try_recv(), Ok(Command::Import(_, Some(_)))));
+        state.pending = None;
+        state.input.text = "different.yaml".into();
+        dispatch(&mut state, "导入并应用", &cmd);
+        assert!(matches!(rx.try_recv(), Ok(Command::Import(_, None))));
+        assert_eq!(
+            crate::saved::display_name("https://example.org/key?token=secret"),
+            "example.org"
+        );
+    }
 }

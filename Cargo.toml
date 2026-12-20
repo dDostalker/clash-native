@@ -27,7 +27,7 @@ clash-lib = { git = "https://github.com/dDostalker/clash-rs.git", rev = "129fa46
 # dev; dev is never rewritten"): this is the rev the workspace is validated
 # against. It pins the same toolchain as the core (1.99.1), needs no `[patch]`
 # of its own, and shares no TLS stack with clash-lib.
-rune = { git = "https://github.com/anomalyco/rune", rev = "a2c59a478a24bd14e40f8fa09a563a23b5135cd9" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "df92b734a0a47fff56cd2fe6ce92e1f815ef415f" }
 
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -66,4 +66,4 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] 
 [patch.crates-io]
 rustls = { git = "https://github.com/oxi-proxy/rustls.git", rev = "194ced9447541db91eccf7d87eb50825f1648196" }
 tokio-rustls = { git = "https://github.com/oxi-proxy/tokio-rustls.git", rev = "b26e3e2b7a0161d505fd12d6e545b16463f1a45f" }
-libyaml-rs = { git = "https://github.com/oxi-proxy/libyaml-rs.git", rev = "2b0da67109c8531d5a3b30e52a034c36f2bac6c9" }
+libyaml-rs = { git = "https://github.com/oxi-proxy/libyaml-rs.git", rev = "957b6b9749b1d0c713663aa21d50ed9c19272740" }

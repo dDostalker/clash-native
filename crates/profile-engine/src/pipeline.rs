@@ -361,6 +361,18 @@ mod tests {
     }
 
     #[test]
+    fn parse_keeps_an_unquoted_ipv6_address_that_ends_in_colons() {
+        // A plain scalar ending in `:` inside a flow collection: what the
+        // libyaml-rs fork clash-lib builds against fixes.
+        let config = parse(
+            "dns:\n  nameserver: [2400:3200::1, 2400:3200::]\nproxies:\n  - {name: A, server: 2001:db8::, port: 443}\n",
+        );
+        assert_eq!(config["dns"]["nameserver"][1], Value::from("2400:3200::"));
+        assert_eq!(config["proxies"][0]["server"], Value::from("2001:db8::"));
+        assert_eq!(config["proxies"][0]["port"], Value::from(443));
+    }
+
+    #[test]
     fn the_app_owns_every_listener() {
         let mut config = parse(
             "port: 7890\nsocks-port: 7891\nredir-port: 7892\ntproxy-port: 7893\nmixed-port: 7894\n\

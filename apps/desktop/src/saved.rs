@@ -10,16 +10,36 @@ pub fn path() -> Result<PathBuf> {
         .ok_or_else(|| CoreError::other("无法定位配置目录"))?
         .join("clash-native/profile.json"))
 }
+pub type Selections = std::collections::BTreeMap<String, String>;
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Saved {
     source: String,
     yaml: String,
+    #[serde(default)]
+    selections: Selections,
 }
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Library {
     entries: Vec<Saved>,
     active: Option<usize>,
+}
+
+pub fn display_name(source: &str) -> String {
+    if source.starts_with("https://") {
+        source
+            .parse::<hyper::Uri>()
+            .ok()
+            .and_then(|u| u.host().map(str::to_owned))
+            .unwrap_or_else(|| "在线订阅".into())
+    } else {
+        Path::new(source)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("本地配置")
+            .to_owned()
+    }
 }
 
 impl Library {
@@ -42,25 +62,28 @@ impl Library {
             .iter()
             .enumerate()
             .map(|(i, item)| {
-                let name = if item.source.starts_with("https://") {
-                    item.source
-                        .parse::<hyper::Uri>()
-                        .ok()
-                        .and_then(|u| u.host().map(str::to_owned))
-                        .unwrap_or_else(|| "在线订阅".into())
-                } else {
-                    Path::new(&item.source)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("本地配置")
-                        .to_owned()
-                };
+                let name = display_name(&item.source);
                 format!("{} · {}", i + 1, name)
             })
             .collect()
     }
     pub fn active(&self) -> Option<usize> {
         self.active
+    }
+    pub fn selections(&self, index: usize) -> Selections {
+        self.entries
+            .get(index)
+            .map(|e| e.selections.clone())
+            .unwrap_or_default()
+    }
+    pub fn remember(&mut self, path: &Path, selections: &Selections) -> Result<()> {
+        let mut next = self.clone();
+        let entry = self
+            .active
+            .and_then(|i| next.entries.get_mut(i))
+            .ok_or_else(|| CoreError::other("当前配置不存在"))?;
+        entry.selections.clone_from(selections);
+        self.commit(path, next)
     }
     pub fn get(&self, index: usize, dir: &Path) -> Result<(String, EffectiveConfig)> {
         let item = self
@@ -90,15 +113,32 @@ impl Library {
         *self = next;
         Ok(())
     }
+    pub fn for_source(&self, source: &str) -> Selections {
+        self.entries
+            .iter()
+            .find(|p| p.source == source)
+            .map(|p| p.selections.clone())
+            .unwrap_or_default()
+    }
     pub fn save(&mut self, path: &Path, source: &str, config: &EffectiveConfig) -> Result<()> {
+        self.save_with(path, source, config, &self.for_source(source))
+    }
+    pub fn save_with(
+        &mut self,
+        path: &Path,
+        source: &str,
+        config: &EffectiveConfig,
+        choices: &Selections,
+    ) -> Result<()> {
         let mut map = profile_engine::parse_config(&config.yaml).map_err(CoreError::other)?;
         map.remove("external-controller-ipc");
+        let pos = self.entries.iter().position(|p| p.source == source);
         let entry = Saved {
             source: source.into(),
             yaml: serde_yaml::to_string(&map).map_err(CoreError::other)?,
+            selections: choices.clone(),
         };
         let mut next = self.clone();
-        let pos = next.entries.iter().position(|p| p.source == source);
         next.active = Some(pos.unwrap_or(next.entries.len()));
         if let Some(i) = pos {
             next.entries[i] = entry;

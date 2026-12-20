@@ -11,6 +11,7 @@ pub mod controller;
 pub mod logging;
 pub mod observer;
 pub mod runtime;
+pub mod tools;
 
 pub use clash_lib::{SocketProtector, set_socket_protector};
 pub use compat::CoreValidator;

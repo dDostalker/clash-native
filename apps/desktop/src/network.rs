@@ -7,20 +7,22 @@ const ROOT: &str = "org.gnome.system.proxy";
 type Key = (&'static str, &'static str);
 const MODE: Key = (ROOT, "mode");
 const HTTP: &str = "org.gnome.system.proxy.http";
-const TARGETS: &[(Key, &str)] = &[
-    ((HTTP, "use-authentication"), "false"),
-    ((HTTP, "host"), "'127.0.0.1'"),
-    ((HTTP, "port"), "7890"),
-    (("org.gnome.system.proxy.https", "host"), "'127.0.0.1'"),
-    (("org.gnome.system.proxy.https", "port"), "7890"),
-    (("org.gnome.system.proxy.socks", "host"), "'127.0.0.1'"),
-    (("org.gnome.system.proxy.socks", "port"), "7890"),
-    (MODE, "'manual'"),
-];
+fn targets(port: &str) -> [(Key, &str); 8] {
+    [
+        ((HTTP, "use-authentication"), "false"),
+        ((HTTP, "host"), "'127.0.0.1'"),
+        ((HTTP, "port"), port),
+        (("org.gnome.system.proxy.https", "host"), "'127.0.0.1'"),
+        (("org.gnome.system.proxy.https", "port"), port),
+        (("org.gnome.system.proxy.socks", "host"), "'127.0.0.1'"),
+        (("org.gnome.system.proxy.socks", "port"), port),
+        (MODE, "'manual'"),
+    ]
+}
 
 #[derive(Default)]
 pub struct DesktopProxy {
-    changes: Vec<(Key, String, &'static str)>,
+    changes: Vec<(Key, String, String)>,
     #[cfg(test)]
     test_dir: Option<tempfile::TempDir>,
 }
@@ -66,12 +68,13 @@ impl DesktopProxy {
         }
         Ok(())
     }
-    pub fn enable(&mut self) -> Result<()> {
+    pub fn enable(&mut self, port: u16) -> Result<()> {
         if self.active() {
             return Ok(());
         }
+        let port = port.to_string();
         let mut plan = Vec::new();
-        for &(key, value) in TARGETS {
+        for (key, value) in targets(&port) {
             let old = self.settings(key, None)?;
             if old != value {
                 plan.push((key, old, value));
@@ -81,7 +84,7 @@ impl DesktopProxy {
             return Err(CoreError::other("桌面已由其他设置指向本地代理"));
         }
         for (key, old, value) in plan {
-            self.changes.push((key, old, value));
+            self.changes.push((key, old, value.to_owned()));
             if let Err(error) = self.write(key, value) {
                 self.restore()?;
                 return Err(error);
@@ -136,17 +139,25 @@ fn check_linux_tun(device: &std::path::Path, status_path: &std::path::Path) -> R
     Ok(())
 }
 
-pub fn overlay(base: &EffectiveConfig, tun: bool, mode: Mode) -> Result<EffectiveConfig> {
+pub fn overlay(
+    base: &EffectiveConfig,
+    tun: bool,
+    mode: Mode,
+    prefs: crate::Preferences,
+    patch: Option<&serde_yaml::Mapping>,
+) -> Result<EffectiveConfig> {
     let mut map = profile_engine::parse_config(&base.yaml).map_err(CoreError::other)?;
-    // Discard provider-supplied routing options, including device paths.
+    if let Some(patch) = patch {
+        profile_engine::pipeline::merge(&mut map, patch)
+            .map_err(|_| CoreError::other("无法合并覆盖项，请检查列表和字段类型"))?;
+    }
+    map.insert("mixed-port".into(), prefs.port.into());
     map.insert(
-        "tun".into(),
-        serde_yaml::to_value(std::collections::BTreeMap::from([
-            ("enable", tun),
-            ("auto-route", true),
-        ]))
-        .map_err(CoreError::other)?,
+        "log-level".into(),
+        serde_yaml::to_value(prefs.level).map_err(CoreError::other)?,
     );
+    prefs.kernel.validate(prefs.port)?;
+    prefs.kernel.apply(&mut map, tun)?;
     map.insert(
         "mode".into(),
         serde_yaml::to_value(mode).map_err(CoreError::other)?,
@@ -170,8 +181,8 @@ mod tests {
         p.test_dir = Some(tempfile::tempdir().unwrap());
         let host = (HTTP, "host");
         p.write(host, "'before'").unwrap();
-        p.enable().unwrap();
-        for &(key, value) in TARGETS {
+        p.enable(17891).unwrap();
+        for (key, value) in targets("17891") {
             assert_eq!(p.settings(key, None).unwrap(), value);
         }
         p.write((HTTP, "port"), "8100").unwrap();
@@ -207,8 +218,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = crate::config(dir.path(), 7890).unwrap();
         for enabled in [true, false] {
-            let cfg = overlay(&base, enabled, Mode::Global).unwrap();
+            let cfg = overlay(
+                &base,
+                enabled,
+                Mode::Global,
+                crate::Preferences {
+                    port: 17891,
+                    level: core_model::LogLevel::Debug,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
             let map = profile_engine::parse_config(&cfg.yaml).unwrap();
+            assert_eq!(map["mixed-port"].as_u64(), Some(17891));
+            assert_eq!(map["log-level"].as_str(), Some("debug"));
             assert_eq!(map["tun"]["enable"].as_bool(), Some(enabled));
             assert_eq!(map["mode"].as_str(), Some("global"));
         }

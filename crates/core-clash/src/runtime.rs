@@ -438,8 +438,12 @@ impl InProcessCore {
 
     /// Ask the running core to time a request through a single node.
     pub async fn delay(&self, node: &str, url: &str) -> Result<u64> {
+        self.delay_with_timeout(node, url, 5000).await
+    }
+
+    pub async fn delay_with_timeout(&self, node: &str, url: &str, timeout_ms: u16) -> Result<u64> {
         let path = format!(
-            "/proxies/{}/delay?timeout=5000&url={}",
+            "/proxies/{}/delay?timeout={timeout_ms}&url={}",
             path_segment(node),
             path_segment(url)
         );
@@ -454,7 +458,7 @@ impl InProcessCore {
         .await
     }
 
-    async fn control<T: Send + 'static>(
+    pub(crate) async fn control<T: Send + 'static>(
         &self,
         action: &'static str,
         operation: impl FnOnce(Controller) -> BoxFuture<'static, Result<T>>,
@@ -623,7 +627,7 @@ struct Rules {
 
 /// `text` as one URL path segment: everything but ASCII letters and digits is
 /// percent-encoded.
-fn path_segment(text: &str) -> String {
+pub(crate) fn path_segment(text: &str) -> String {
     text.bytes()
         .map(|byte| {
             if byte.is_ascii_alphanumeric() {

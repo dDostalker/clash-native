@@ -28,7 +28,7 @@ fn segment(name: &'static str, active: bool, t: Theme, f: impl Fn(&mut State) + 
 }
 
 fn plot(s: &State, t: Theme, dark: bool, compact: bool) -> El {
-    let period = s.period.unwrap_or(60);
+    let period = s.prefs.period;
     let colors = [
         oklch(if dark { 0.76 } else { 0.59 }, 0.183, 254.),
         oklch(if dark { 0.78 } else { 0.62 }, 0.14, 163.),
@@ -36,7 +36,7 @@ fn plot(s: &State, t: Theme, dark: bool, compact: bool) -> El {
     let mut range = row().gap(2.).px(2.).py(2.).radius(7.).fill(t.bg);
     for (name, seconds) in [("15s", 15), ("30s", 30), ("60s", 60)] {
         range = range.child(segment(name, period == seconds, t, move |s| {
-            s.period = Some(seconds)
+            settings::change(s, |p| p.period = seconds)
         }));
     }
     let samples: Vec<_> = s
@@ -148,10 +148,9 @@ pub(super) fn overview(s: &State, t: Theme, dark: bool, compact: bool) -> El {
                 dispatch(s, "切换模式", &Command::Mode(mode))
             })
         } else {
-            row()
-                .h(24.)
-                .center()
-                .child(label(name, 12., t.text_secondary))
+            segment(name, s.prefs.mode == mode, t, move |s| {
+                settings::change(s, |p| p.mode = mode)
+            })
         };
         modes = modes.child(item.w(0.).grow(1.));
     }
@@ -161,7 +160,14 @@ pub(super) fn overview(s: &State, t: Theme, dark: bool, compact: bool) -> El {
                 .center_y()
                 .gap(7.)
                 .child(icon(&GLOBE, 16.).color(blue()))
-                .child(heading("代理模式", t)),
+                .child(heading(
+                    if s.status.is_running() {
+                        "代理模式"
+                    } else {
+                        "启动模式"
+                    },
+                    t,
+                )),
         )
         .child(modes)
         .child(divider(t))
@@ -173,7 +179,7 @@ pub(super) fn overview(s: &State, t: Theme, dark: bool, compact: bool) -> El {
             t,
         ))
         .child(divider(t))
-        .child(setting("混合端口", "7890", t).h(28.));
+        .child(link("节点测速", "查看测速", "", Speed, t));
     let info = tile(t)
         .child(
             row()

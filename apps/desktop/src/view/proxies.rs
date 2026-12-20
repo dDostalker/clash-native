@@ -13,6 +13,9 @@ pub(super) fn render(s: &State, t: Theme) -> El {
         return list.child(label("读取失败，请刷新", 14., t.text_secondary));
     }
     let groups: Vec<_> = s.proxies.iter().filter(|p| !p.all.is_empty()).collect();
+    if groups.is_empty() {
+        return list.child(label("暂无策略组", 14., t.text_secondary));
+    }
     let expanded = s
         .group
         .as_deref()
@@ -63,31 +66,6 @@ pub(super) fn render(s: &State, t: Theme) -> El {
             }
         }
         list = list.child(block);
-    }
-    list = list.child(divider(t)).child(heading("节点延迟", t));
-    for p in s.proxies.iter().filter(|p| {
-        p.all.is_empty() && !matches!(p.name.as_str(), "REJECT" | "REJECT-DROP" | "PASS")
-    }) {
-        let cmd = Command::Delay(p.name.clone());
-        let value = s
-            .delays
-            .get(&p.name)
-            .cloned()
-            .or_else(|| p.last_delay().filter(|n| *n > 0).map(|n| format!("{n} ms")))
-            .unwrap_or_default();
-        list = list.child(
-            row()
-                .center_y()
-                .w_full()
-                .gap(10.)
-                .child(label(&p.name, 14., t.text))
-                .child(spacer())
-                .child(label(value, 14., t.text_secondary))
-                .child(
-                    action("测速", t, move |s| dispatch(s, "测速", &cmd))
-                        .key(format!("delay-{}", p.name)),
-                ),
-        );
     }
     list
 }
