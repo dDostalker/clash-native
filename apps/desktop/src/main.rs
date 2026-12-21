@@ -1,6 +1,7 @@
 //! The desktop executable owns the proxy core for the lifetime of the application.
 #![forbid(unsafe_code)]
 
+mod crash;
 mod import;
 mod kernel;
 mod latency;
@@ -178,6 +179,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = config_store::config_dir()?;
     let data = config_store::data_dir()?;
     config_store::initialize(&root, &data)?;
+    crash::install(data.join("logs"));
     // The kernel cache persists. Only the private controller socket is ephemeral.
     let dir = tempfile::tempdir()?;
     let builtin = config(dir.path(), 7890)?;
@@ -339,7 +341,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }));
     let (desktop, watchdog) = watchdog::start(desktop, core.clone(), ui.clone())?;
     let emergency_proxy = desktop.clone();
-    let worker = std::thread::spawn(move || -> core_model::Result<()> {
+    let worker = std::thread::Builder::new().name("core-worker".into());
+    let worker = worker.spawn(move || -> core_model::Result<()> {
         let _watchdog = watchdog;
         let mut tun = false;
         #[cfg(target_os = "linux")]
@@ -862,7 +865,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         stopped?;
         restored
-    });
+    })?;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.run()));
     drop(tray);
     let _ = tx.send(Command::Quit);
@@ -874,7 +877,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(payload) = result {
         std::panic::resume_unwind(payload);
     }
-    cleanup.expect("core worker panicked")?;
+    match cleanup {
+        Ok(result) => result?,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
     Ok(())
 }
 
