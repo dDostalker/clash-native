@@ -45,6 +45,24 @@ enum Command {
     Quit,
 }
 
+fn kernel_editable(status: CoreState, system_proxy: bool) -> bool {
+    status == CoreState::Stopped && !system_proxy
+}
+
+impl Command {
+    fn changes_kernel_settings(&self, current: Preferences) -> bool {
+        match self {
+            Self::Patch(_) => true,
+            Self::Preferences(next) => {
+                current.port != next.port
+                    || current.level != next.level
+                    || current.kernel != next.kernel
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     page: view::Page,
@@ -65,7 +83,6 @@ struct State {
     prompt: Option<tray::Prompt>,
     tun: bool,
     prefs: Preferences,
-    port_input: rune::TextEdit,
     settings: view::SettingsState,
     history: std::collections::VecDeque<(std::time::Instant, core_model::Traffic)>,
     snapshot: Option<core_model::TelemetrySnapshot>,
@@ -244,7 +261,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         s.has_backup = has_backup;
         s.prefs = prefs;
         s.settings.sync(prefs);
-        s.port_input = rune::TextEdit::new(prefs.port.to_string());
         s.commands = Some(sender);
         s.profile = Some(initial_name);
         s.saved = persisted;
@@ -346,11 +362,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if matches!(command, Command::Quit) {
                 break;
             }
+            // A file picker or queued command can outlive the editable state.
+            let changes_kernel = command.changes_kernel_settings(prefs);
+            if changes_kernel && !kernel_editable(core.state(), desktop.active()) {
+                ui.update(|s, _| s.pending = None);
+                continue;
+            }
             if let Command::Patch(path) = command {
                 let result = (|| -> core_model::Result<_> {
-                    if core.state() != CoreState::Stopped || desktop.active() {
-                        return Err(core_model::CoreError::other("请先停止内核并关闭系统代理"));
-                    }
                     let next = path.as_deref().map(kernel::patch).transpose()?;
                     network::overlay(&config, false, prefs.mode, prefs, next.as_ref())?;
                     if persisted {
@@ -404,21 +423,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Command::Preferences(mut next) = command {
                 next.allow_lan = prefs.allow_lan;
-                let locked = core.state() != CoreState::Stopped || desktop.active();
-                let changed = prefs.port != next.port
-                    || prefs.level != next.level
-                    || prefs.kernel != next.kernel;
-                let result = if locked && changed {
-                    Err(core_model::CoreError::other("请先停止内核并关闭系统代理"))
+                let check = if changes_kernel {
+                    network::overlay(&config, false, next.mode, next, patch.as_ref()).map(|_| ())
                 } else {
-                    let check = if changed {
-                        network::overlay(&config, false, next.mode, next, patch.as_ref())
-                            .map(|_| ())
-                    } else {
-                        Ok(())
-                    };
-                    check.and_then(|_| next.save(&preferences, prefs))
+                    Ok(())
                 };
+                let result = check.and_then(|_| next.save(&preferences, prefs));
                 if result.is_ok() {
                     prefs = next;
                 }
@@ -427,9 +437,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Err(e) = result {
                         s.error = Some(format!("保存设置失败 · {e}"));
                         return;
-                    }
-                    if s.prefs.port != next.port {
-                        s.port_input = rune::TextEdit::new(next.port.to_string());
                     }
                     s.settings.update_ports(s.prefs, next);
                     if s.prefs.probe != next.probe {

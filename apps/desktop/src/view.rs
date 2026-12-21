@@ -111,7 +111,10 @@ fn button(name: &'static str, cmd: Command, t: Theme) -> El {
     action(name, t, move |s| dispatch(s, name, &cmd))
 }
 pub(crate) fn dispatch(s: &mut State, name: &'static str, cmd: &Command) {
-    if s.pending.is_some() {
+    if s.pending.is_some()
+        || (cmd.changes_kernel_settings(s.prefs)
+            && !crate::kernel_editable(s.status, s.system_proxy))
+    {
         return;
     }
     let command = if let Command::Import(input) = cmd {
@@ -203,13 +206,20 @@ fn link(name: &'static str, key: &'static str, value: &str, page: Page, t: Theme
 fn toggle(s: &State, t: Theme) -> El {
     let on = s.status.is_running();
     let name = if on { "停止" } else { "启动内核" };
+    let enabled = s.pending.is_none()
+        && matches!(
+            s.status,
+            core_model::CoreState::Running | core_model::CoreState::Stopped
+        );
     switch(
         name,
         on,
-        true,
+        enabled,
         if on { Command::Stop } else { Command::Start },
         t,
     )
+    .key("kernel-toggle")
+    .disabled(!enabled)
 }
 fn switch(name: &'static str, on: bool, enabled: bool, command: Command, t: Theme) -> El {
     let mut track = row()
@@ -664,16 +674,26 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
         .gap(8.)
         .child(text(title).font(ui_font(17., 630.)).color(t.text))
         .child(spacer());
-    if let Some(task) = s.pending {
-        toolbar = toolbar.child(label(format!("正在{task}…"), 12., t.text_secondary));
-    } else {
-        if s.page == Overview && s.status.is_running() {
-            toolbar = toolbar.child(button("重启", Command::Restart, t));
-        }
-        toolbar = toolbar
-            .child(label(status, 12., t.text_secondary))
-            .child(toggle(s, t));
+    if s.page == Overview {
+        let restart = button("重启", Command::Restart, t);
+        toolbar = toolbar.child(
+            if s.status == core_model::CoreState::Running && s.pending.is_none() {
+                restart
+            } else {
+                restart.disabled(true).inert().opacity(0.45)
+            },
+        );
     }
+    let message = s
+        .pending
+        .map_or_else(|| status.to_owned(), |task| format!("正在{task}…"));
+    toolbar = toolbar
+        .child(
+            label(message, 12., t.text_secondary)
+                .max_w((available - 2. * pad - 188.).clamp(56., 156.))
+                .elide_middle(),
+        )
+        .child(toggle(s, t));
     let mut body = col()
         .key(title)
         .grow(1.)

@@ -20,8 +20,7 @@ enum Tab {
 #[derive(Default)]
 pub(crate) struct SettingsState {
     tab: Tab,
-    ports: [rune::TextEdit; 3],
-    domain: rune::TextEdit,
+    ports: [rune::TextEdit; 4],
     rules: Option<Vec<core_model::RuleInfo>>,
     providers: Option<Vec<(String, bool)>>,
     query: rune::TextEdit,
@@ -34,13 +33,19 @@ pub(crate) struct SettingsState {
 
 impl SettingsState {
     pub fn sync(&mut self, p: Preferences) {
-        self.update_ports(Preferences::default(), p)
+        self.ports = Listener::ALL.map(|listener| rune::TextEdit::new(listener.display(p)));
     }
     pub fn update_ports(&mut self, old: Preferences, new: Preferences) {
-        let ports = |p: Preferences| [p.kernel.http, p.kernel.socks, p.kernel.dns_port];
-        for ((field, from), to) in self.ports.iter_mut().zip(ports(old)).zip(ports(new)) {
-            if from != to {
-                *field = rune::TextEdit::new(to.map(|n| n.to_string()).unwrap_or_default());
+        for listener in Listener::ALL {
+            let value = listener.value(new);
+            if value != listener.value(old) {
+                // Keep the last port ready for re-enabling an independent listener.
+                let shown = if value.is_none() && listener.optional() {
+                    old
+                } else {
+                    new
+                };
+                self.ports[listener as usize] = rune::TextEdit::new(listener.display(shown));
             }
         }
     }
@@ -68,7 +73,7 @@ impl SettingsState {
     }
 }
 
-use core_model::{CoreState, LogLevel};
+use core_model::LogLevel;
 
 pub(super) fn change(s: &mut State, edit: impl FnOnce(&mut Preferences)) {
     let mut next = s.prefs;
@@ -76,6 +81,10 @@ pub(super) fn change(s: &mut State, edit: impl FnOnce(&mut Preferences)) {
     if next != s.prefs {
         dispatch(s, "保存设置", &Command::Preferences(next));
     }
+}
+
+fn disabled_control(control: El) -> El {
+    control.disabled(true).inert().opacity(0.55)
 }
 
 pub(super) fn choices<V: Copy + Eq + 'static>(
@@ -110,19 +119,12 @@ pub(super) fn choices<V: Copy + Eq + 'static>(
             },
         )));
     }
-    bar
-}
-
-fn set_port(s: &mut State) {
-    match s.port_input.text.trim().parse::<u16>() {
-        Ok(port) if port != 0 => change(s, |p| p.port = port),
-        _ => s.error = Some("请输入 1–65535 之间的混合端口".into()),
-    }
+    if enabled { bar } else { disabled_control(bar) }
 }
 
 pub(super) fn render(s: &State, t: Theme, themes: El, compact: bool) -> El {
     let p = s.prefs;
-    let unlocked = s.status == CoreState::Stopped && !s.system_proxy;
+    let unlocked = crate::kernel_editable(s.status, s.system_proxy) && s.pending.is_none();
     let card = |name| group(t).py(14.).gap(10.).child(heading(name, t));
     let appearance = card("外观").child(themes);
     let mut tabs = col().w_full().gap(5.);
@@ -163,39 +165,17 @@ pub(super) fn render(s: &State, t: Theme, themes: El, compact: bool) -> El {
     if s.settings.tab == Tab::Tools {
         return page.child(tools::render(s, t, compact));
     }
-    if !unlocked {
-        page = page.child(
-            label(
-                "停止内核并关闭系统代理后可修改内核设置",
-                14.,
-                t.text_secondary,
-            )
-            .w_full()
-            .wrap(),
-        );
-    }
     let k = p.kernel;
     let dns_enabled = k.resolver.upstream().is_some()
         || (k.resolver == Resolver::Profile && s.settings.profile_dns);
     match s.settings.tab {
         Tab::Network => {
-            let port = if unlocked {
-                port_row(
-                    "混合端口",
-                    t,
-                    rune::text_input(&s.port_input, ui_font(14., 400.))
-                        .on_edit(|s: &mut State| &mut s.port_input),
-                    set_port,
-                )
-            } else {
-                setting("混合端口", &p.port.to_string(), t)
-            };
             let network = card("本机监听")
-                .child(port)
+                .child(Listener::Mixed.row(s, t, unlocked))
                 .child(divider(t))
-                .child(optional_port(s, t, 0, unlocked))
+                .child(Listener::Http.row(s, t, unlocked))
                 .child(divider(t))
-                .child(optional_port(s, t, 1, unlocked));
+                .child(Listener::Socks.row(s, t, unlocked));
             return page.child(network).child(
                 card("连接")
                     .child(tri("IPv6", k.ipv6, |p, v| p.kernel.ipv6 = v, t, unlocked))
@@ -280,7 +260,7 @@ pub(super) fn render(s: &State, t: Theme, themes: El, compact: bool) -> El {
                         t,
                         unlocked,
                     ))
-                    .child(optional_port(s, t, 2, unlocked)),
+                    .child(Listener::Dns.row(s, t, unlocked)),
             );
         }
         Tab::Tun => {
@@ -320,21 +300,12 @@ pub(super) fn render(s: &State, t: Theme, themes: El, compact: bool) -> El {
                     unlocked,
                 ));
             }
-            if !dns_enabled && !k.intercept_dns {
-                return page.child(
-                    tun.child(
-                        label("接管 DNS 需要先启用内核 DNS", 14., t.text_secondary)
-                            .w_full()
-                            .wrap(),
-                    ),
-                );
-            }
             return page.child(tun.child(heading("接管 DNS · 53", t)).child(choices(
                 t,
                 k.intercept_dns,
                 &[("关闭", false), ("开启", true)],
                 |p, v| p.kernel.intercept_dns = v,
-                unlocked,
+                unlocked && (dns_enabled || k.intercept_dns),
             )));
         }
         Tab::Performance => {
@@ -499,41 +470,41 @@ pub(super) fn render(s: &State, t: Theme, themes: El, compact: bool) -> El {
     if let Some(name) = &s.settings.patch {
         patch = patch.child(label(name, 14., t.text_secondary).w_full().elide_middle());
     }
-    if unlocked {
-        let mut buttons = row().gap(8.).child(
-            row()
-                .key("open-patch")
-                .role("button")
-                .label("选择覆盖文件")
-                .h(32.)
-                .px(10.)
-                .center()
-                .radius(6.)
-                .border(1., t.card_border)
-                .child(label("选择 YAML", 14., t.text))
-                .on_press(|_: &mut State, tx: &mut rune::Tx| {
-                    tx.open_file(
-                        rune::FileDialogOptions {
-                            title: "选择当前配置的覆盖文件".into(),
-                            ..Default::default()
-                        }
-                        .filter("YAML", &["yaml", "yml", "YAML", "YML"]),
-                        |s: &mut State, r, _| match r {
-                            Ok(Some(path)) => dispatch(s, "校验覆盖", &Command::Patch(Some(path))),
-                            Ok(None) => {}
-                            Err(_) => s.error = Some("无法选择覆盖文件".into()),
-                        },
-                    )
-                }),
-        );
-        if s.settings.patch.is_some() {
-            buttons = buttons.child(button("移除覆盖", Command::Patch(None), t));
-        }
-        patch = patch.child(buttons);
+    let mut buttons = row().w_full().gap(8.).child(
+        row()
+            .key("open-patch")
+            .w(0.)
+            .grow(1.)
+            .role("button")
+            .label("选择覆盖文件")
+            .h(32.)
+            .px(10.)
+            .center()
+            .radius(6.)
+            .border(1., t.card_border)
+            .child(label("选择 YAML", 14., t.text))
+            .on_press(|_: &mut State, tx: &mut rune::Tx| {
+                tx.open_file(
+                    rune::FileDialogOptions {
+                        title: "选择当前配置的覆盖文件".into(),
+                        ..Default::default()
+                    }
+                    .filter("YAML", &["yaml", "yml", "YAML", "YML"]),
+                    |s: &mut State, r, _| match r {
+                        Ok(Some(path)) => dispatch(s, "校验覆盖", &Command::Patch(Some(path))),
+                        Ok(None) => {}
+                        Err(_) => s.error = Some("无法选择覆盖文件".into()),
+                    },
+                )
+            }),
+    );
+    if s.settings.patch.is_some() {
+        buttons = buttons.child(button("移除覆盖", Command::Patch(None), t).w(0.).grow(1.));
     }
-    if unlocked || s.settings.patch.is_some() {
-        page = page.child(patch);
+    if !unlocked {
+        buttons = disabled_control(buttons);
     }
+    page = page.child(patch.child(buttons));
     let mut dirs = row().w_full().gap(8.);
     for (name, path) in [
         ("打开配置目录", config_store::config_dir as fn() -> _),
@@ -607,62 +578,140 @@ fn tri(
         ))
 }
 
-fn port_row(name: &'static str, t: Theme, input: El, apply: impl Fn(&mut State) + 'static) -> El {
-    row()
-        .key(name)
-        .w_full()
-        .center_y()
-        .gap(8.)
-        .child(label(name, 14., t.text))
-        .child(spacer())
-        .child(
-            row()
-                .w(86.)
-                .h(32.)
-                .px(7.)
-                .center_y()
-                .fill(t.bg)
-                .radius(6.)
-                .border(1., t.card_border)
-                .child(
-                    input
-                        .key(format!("port-{name}"))
-                        .label(name)
-                        .w_full()
-                        .color(t.text)
-                        .placeholder("关闭", t.text_secondary),
-                ),
-        )
-        .child(action("应用", t, apply).key(format!("apply-{name}")))
+#[derive(Clone, Copy, PartialEq)]
+enum Listener {
+    Mixed,
+    Http,
+    Socks,
+    Dns,
 }
 
-fn optional_port(s: &State, t: Theme, i: usize, enabled: bool) -> El {
-    let name = ["HTTP", "SOCKS5", "本机 DNS"][i];
-    if !enabled {
-        let k = s.prefs.kernel;
-        let value = [k.http, k.socks, k.dns_port][i]
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "关闭".into());
-        return setting(name, &value, t);
+impl Listener {
+    const ALL: [Self; 4] = [Self::Mixed, Self::Http, Self::Socks, Self::Dns];
+
+    fn optional(self) -> bool {
+        matches!(self, Self::Http | Self::Socks)
     }
-    let input = rune::text_input(&s.settings.ports[i], ui_font(14., 400.))
-        .on_edit(move |s: &mut State| &mut s.settings.ports[i]);
-    port_row(name, t, input, move |s| {
-        let raw = s.settings.ports[i].text.trim();
-        let port = if raw.is_empty() {
+
+    fn value(self, p: Preferences) -> Option<u16> {
+        match self {
+            Self::Mixed => Some(p.port),
+            Self::Http => p.kernel.http,
+            Self::Socks => p.kernel.socks,
+            Self::Dns => p.kernel.dns_port,
+        }
+    }
+
+    fn display(self, p: Preferences) -> String {
+        match (self, self.value(p)) {
+            (_, Some(port)) => port.to_string(),
+            (Self::Http, None) => "7891".into(),
+            (Self::Socks, None) => "7892".into(),
+            _ => String::new(),
+        }
+    }
+
+    fn apply(self, s: &mut State, disable: bool) {
+        if !crate::kernel_editable(s.status, s.system_proxy) || s.pending.is_some() {
+            return;
+        }
+        let raw = s.settings.ports[self as usize].text.trim();
+        let value = if (disable && self.optional()) || (self == Self::Dns && raw.is_empty()) {
             None
-        } else if let Ok(v) = raw.parse::<u16>() {
-            Some(v)
+        } else if let Ok(port @ 1..=65535) = raw.parse::<u16>() {
+            Some(port)
         } else {
-            s.error = Some("端口范围为 1–65535，留空关闭".into());
+            s.error = Some("端口范围为 1–65535".into());
             return;
         };
-        change(s, |p| match i {
-            0 => p.kernel.http = port,
-            1 => p.kernel.socks = port,
-            _ => p.kernel.dns_port = port,
+        s.error = None;
+        change(s, |p| match self {
+            Self::Mixed => p.port = value.unwrap(),
+            Self::Http => p.kernel.http = value,
+            Self::Socks => p.kernel.socks = value,
+            Self::Dns => p.kernel.dns_port = value,
         });
-    })
+    }
+
+    fn row(self, s: &State, t: Theme, enabled: bool) -> El {
+        let name = match self {
+            Self::Mixed => "混合端口",
+            Self::Http => "HTTP",
+            Self::Socks => "SOCKS5",
+            Self::Dns => "本机 DNS",
+        };
+        let index = self as usize;
+        let current = self.value(s.prefs);
+        let saved;
+        let edit = if enabled || (self.optional() && current.is_none()) {
+            &s.settings.ports[index]
+        } else {
+            saved = rune::TextEdit::new(self.display(s.prefs));
+            &saved
+        };
+        let disable =
+            self.optional() && current.is_some() && edit.text.parse::<u16>().ok() == current;
+        let verb = if disable {
+            "关闭"
+        } else if self.optional() && current.is_none() {
+            "开启"
+        } else {
+            "应用"
+        };
+        let input = rune::text_input(edit, ui_font(14., 400.))
+            .key(format!("port-{name}"))
+            .label(name)
+            .w_full()
+            .color(t.text)
+            .placeholder(
+                if self == Self::Dns {
+                    "关闭"
+                } else {
+                    "端口"
+                },
+                t.text_secondary,
+            )
+            .on_edit(move |s: &mut State| &mut s.settings.ports[index])
+            .on_input_change(move |s: &mut State, _| {
+                let edit = &mut s.settings.ports[index];
+                if !edit.text.bytes().all(|c| c.is_ascii_digit()) {
+                    edit.amend_text(
+                        edit.text
+                            .chars()
+                            .filter(char::is_ascii_digit)
+                            .collect::<String>(),
+                    );
+                }
+            })
+            .on_submit(move |s: &mut State, _| self.apply(s, false));
+        let row = row()
+            .key(name)
+            .w_full()
+            .h(34.)
+            .center_y()
+            .gap(8.)
+            .child(label(name, 14., t.text))
+            .child(spacer())
+            .child(
+                row()
+                    .w(86.)
+                    .h(32.)
+                    .px(7.)
+                    .center_y()
+                    .fill(t.bg)
+                    .radius(6.)
+                    .border(1., t.card_border)
+                    .child(input),
+            )
+            .child(
+                action(verb, t, move |s| self.apply(s, disable))
+                    .key(format!("apply-{name}"))
+                    .label(format!("{verb}{name}"))
+                    .w(56.)
+                    .h(32.),
+            );
+        if enabled { row } else { disabled_control(row) }
+    }
 }
 
 #[test]
@@ -672,17 +721,150 @@ fn port_rejects_invalid_values_and_preserves_other_prefs() {
         commands: Some(tx),
         ..Default::default()
     };
-    s.prefs.period = 15;
+    s.prefs.capacity = 500;
     for value in ["0", "65536", "abc", ""] {
-        s.port_input = rune::TextEdit::new(value);
-        set_port(&mut s);
+        s.settings.ports[Listener::Mixed as usize] = rune::TextEdit::new(value);
+        Listener::Mixed.apply(&mut s, false);
         assert!(s.error.is_some());
         assert!(rx.try_recv().is_err());
     }
-    s.port_input = rune::TextEdit::new(" 9080 ");
-    set_port(&mut s);
+    s.settings.ports[Listener::Mixed as usize] = rune::TextEdit::new(" 9080 ");
+    Listener::Mixed.apply(&mut s, false);
     let Command::Preferences(p) = rx.try_recv().unwrap() else {
         panic!()
     };
-    assert_eq!((p.port, p.period), (9080, 15));
+    assert_eq!((p.port, p.capacity), (9080, 500));
+}
+
+#[test]
+fn locked_settings_reject_stale_actions_but_allow_appearance_changes() {
+    use core_model::CoreState::*;
+    for (status, system_proxy) in [
+        (Stopped, true),
+        (Starting, false),
+        (Running, false),
+        (Reloading, false),
+        (Stopping, false),
+        (Running, true),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = State {
+            commands: Some(tx),
+            status,
+            system_proxy,
+            ..Default::default()
+        };
+        change(&mut s, |p| p.port = 9080);
+        change(&mut s, |p| p.level = LogLevel::Debug);
+        change(&mut s, |p| p.kernel.intercept_dns = !p.kernel.intercept_dns);
+        dispatch(
+            &mut s,
+            "校验覆盖",
+            &Command::Patch(Some("test.yaml".into())),
+        );
+        dispatch(&mut s, "移除覆盖", &Command::Patch(None));
+        assert!(rx.try_recv().is_err());
+        assert!(s.pending.is_none() && s.error.is_none());
+        change(&mut s, |p| p.dark = Some(true));
+        assert!(matches!(rx.try_recv(), Ok(Command::Preferences(p)) if p.dark == Some(true)));
+        s.pending = None;
+        s.status = Stopped;
+        s.system_proxy = false;
+        change(&mut s, |p| p.port = 9080);
+        assert!(matches!(rx.try_recv(), Ok(Command::Preferences(p)) if p.port == 9080));
+    }
+}
+
+#[test]
+fn listener_buttons_apply_and_reuse_custom_ports() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut s = State {
+        commands: Some(tx),
+        ..Default::default()
+    };
+    s.settings.sync(s.prefs);
+    let click = |s: &mut State, listener: Listener, disable| {
+        listener.apply(s, disable);
+        let Command::Preferences(next) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        s.settings.update_ports(s.prefs, next);
+        s.prefs = next;
+        s.pending = None;
+    };
+    click(&mut s, Listener::Http, false);
+    click(&mut s, Listener::Socks, false);
+    assert_eq!(
+        (s.prefs.kernel.http, s.prefs.kernel.socks),
+        (Some(7891), Some(7892))
+    );
+    s.settings.ports[Listener::Http as usize] = rune::TextEdit::new("9081");
+    click(&mut s, Listener::Http, false);
+    click(&mut s, Listener::Http, true);
+    assert_eq!(
+        (s.prefs.kernel.http, s.prefs.kernel.socks),
+        (None, Some(7892))
+    );
+    click(&mut s, Listener::Http, false);
+    assert_eq!(s.prefs.kernel.http, Some(9081));
+}
+
+#[test]
+fn listener_geometry_survives_core_transitions() {
+    use core_model::CoreState::*;
+    for width in [420., 736., 1440.] {
+        let mut reference = None;
+        for (status, proxy, pending) in [
+            (Stopped, false, None),
+            (Stopped, false, Some("启动内核")),
+            (Starting, false, None),
+            (Running, false, None),
+            (Reloading, true, None),
+            (Stopping, true, None),
+            (Stopped, true, None),
+        ] {
+            let mut state = State {
+                page: Page::Settings,
+                status,
+                system_proxy: proxy,
+                pending,
+                ..Default::default()
+            };
+            state.settings.tab = Tab::Network;
+            state.prefs.kernel.http = Some(9081);
+            state.settings.sync(state.prefs);
+            let mut rt = rune::Runtime::new(
+                state,
+                super::render,
+                (width, 900.),
+                rune::Env::new(false, 1.),
+            );
+            rt.frame(0.);
+            let elements = rt.elements();
+            let mut rects = Vec::new();
+            for key in [
+                "port-混合端口",
+                "apply-混合端口",
+                "port-HTTP",
+                "apply-HTTP",
+                "port-SOCKS5",
+                "apply-SOCKS5",
+                "kernel-toggle",
+            ] {
+                let e = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key}"));
+                if key != "kernel-toggle" {
+                    assert_eq!(e.disabled, status != Stopped || proxy || pending.is_some());
+                }
+                rects.push(e.rect);
+            }
+            assert_eq!(
+                reference.get_or_insert_with(|| rects.clone()),
+                &rects,
+                "{width} {status:?}"
+            );
+        }
+    }
 }

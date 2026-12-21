@@ -6,57 +6,29 @@ pub(super) fn render(s: &State, t: Theme, compact: bool) -> El {
             .py(16.)
             .child(label("内核未启动", 14., t.text_secondary));
     }
-    let mut page = section();
-    let mut dns = group(t).py(14.).gap(10.).child(heading("DNS 查询", t));
-    let input = row()
-        .w(0.)
-        .grow(1.)
-        .h(34.)
-        .center_y()
-        .px(8.)
-        .fill(t.bg)
-        .radius(7.)
-        .child(
-            rune::text_input(&s.settings.domain, ui_font(14., 400.))
-                .key("dns-query")
-                .label("域名")
-                .placeholder("example.com", t.text_secondary)
-                .w_full()
-                .color(t.text)
-                .on_edit(|s: &mut State| &mut s.settings.domain),
-        );
-    let mut query = row().w_full().gap(6.).center_y().child(input);
-    for (name, ipv6) in [("A", false), ("AAAA", true)] {
-        query = query.child(
-            action(name, t, move |s| {
-                dispatch(
-                    s,
-                    "查询 DNS",
-                    &Command::Tool(Tool::Lookup {
-                        domain: s.settings.domain.text.clone(),
-                        ipv6,
-                    }),
-                )
-            })
-            .px(8.),
-        );
-    }
-    dns = dns.child(query).child(
-        row()
-            .gap(6.)
-            .child(button("清理 DNS", Command::Tool(Tool::FlushDns), t))
-            .child(button("清理 Fake-IP", Command::Tool(Tool::FlushFakeIp), t)),
-    );
-    page = page.child(dns);
-    let mut bar = row().gap(6.).w_full();
-    for (name, tool) in [
+    let mut controls = group(t).py(14.).gap(8.);
+    let clear = [
+        ("清理 DNS", Tool::FlushDns),
+        ("清理 Fake-IP", Tool::FlushFakeIp),
+    ];
+    let inspect = [
         ("内核版本", Tool::Version),
         ("分流规则", Tool::Rules),
         ("提供者", Tool::Providers),
-    ] {
-        bar = bar.child(button(name, Command::Tool(tool), t).px(if compact { 5. } else { 12. }));
+    ];
+    for items in [clear.as_slice(), inspect.as_slice()] {
+        let mut bar = row().w_full().gap(8.);
+        for (name, tool) in items {
+            bar = bar.child(
+                button(name, Command::Tool(tool.clone()), t)
+                    .px(2.)
+                    .w(0.)
+                    .grow(1.),
+            );
+        }
+        controls = controls.child(bar);
     }
-    page = page.child(bar);
+    let mut page = section().child(controls);
     let state = &s.settings;
     if let Some(msg) = &state.message {
         page = page.child(
@@ -175,7 +147,7 @@ pub(super) fn render(s: &State, t: Theme, compact: bool) -> El {
         if (state.page + 1) * SIZE < matched {
             nav = nav.child(action("下一页", t, |s| s.settings.page += 1));
         }
-        page = page.child(nav).child(panel);
+        page = page.child(panel.child(nav));
     }
     page
 }
