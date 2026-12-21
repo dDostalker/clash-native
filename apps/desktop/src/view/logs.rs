@@ -16,7 +16,7 @@ fn badge(level: LogLevel, dark: bool) -> (&'static str, Color) {
     (name, oklch(lightness, chroma, hue))
 }
 
-pub(super) fn render(s: &State, t: Theme, dark: bool, compact: bool) -> El {
+pub(super) fn render(s: &State, t: Theme, dark: bool) -> El {
     let mut filters = row().w_full().gap(4.);
     for (name, level) in [
         ("全部", None),
@@ -28,6 +28,8 @@ pub(super) fn render(s: &State, t: Theme, dark: bool, compact: bool) -> El {
     ] {
         let color = level.map_or(t.text, |l| badge(l, dark).1);
         let mut tab = row()
+            .w(0.)
+            .grow(1.)
             .key(name)
             .role("button")
             .label(name)
@@ -36,11 +38,6 @@ pub(super) fn render(s: &State, t: Theme, dark: bool, compact: bool) -> El {
             .radius(6.)
             .on_press(move |s: &mut State| s.log_filter = level)
             .child(label(name, 14., color));
-        if compact {
-            tab = tab.w(0.).grow(1.);
-        } else {
-            tab = tab.px(10.);
-        }
         if s.log_filter == level {
             tab = tab.fill(t.bg).border(1., color);
         }

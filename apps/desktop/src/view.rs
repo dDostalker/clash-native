@@ -75,8 +75,12 @@ fn label(value: impl Into<String>, size: f32, color: Color) -> El {
 fn spacer() -> El {
     row().grow(1.0)
 }
+const PAGE_WIDTH: f32 = 880.;
+const CARD_INSET: f32 = 14.;
+const SECTION_GAP: f32 = 12.;
+
 fn section() -> El {
-    col().w_full().gap(14.)
+    col().w_full().min_w(0.).gap(SECTION_GAP)
 }
 fn divider(t: Theme) -> El {
     row().w_full().h(1.).fill(t.separator)
@@ -172,23 +176,28 @@ fn blue() -> Color {
 fn group(t: Theme) -> El {
     col()
         .w_full()
-        .px(14.)
+        .min_w(0.)
+        .px(CARD_INSET)
         .radius(10.)
         .fill(t.card)
         .border(1., t.card_border)
 }
 fn setting(name: &str, value: &str, t: Theme) -> El {
-    row()
+    let mut item = row()
         .w_full()
         .h(39.)
         .center_y()
         .child(label(name, 13., t.text))
-        .child(spacer())
-        .child(
+        .child(spacer());
+    if !value.is_empty() {
+        item = item.child(
             label(value, 13., t.text_secondary)
+                .min_w(0.)
                 .max_w(124.)
                 .elide_middle(),
-        )
+        );
+    }
+    item
 }
 fn link(name: &'static str, key: &'static str, value: &str, page: Page, t: Theme) -> El {
     setting(name, value, t)
@@ -414,7 +423,7 @@ fn content(s: &State, t: Theme, dark: bool, compact: bool) -> El {
             }
             return settings::render(s, t, options, compact);
         }
-        Logs => return logs::render(s, t, dark, compact),
+        Logs => return logs::render(s, t, dark),
         Proxies => return proxies::render(s, t),
         Speed => return speed::render(s, t, dark, compact),
         Connections => {
@@ -506,18 +515,28 @@ fn content(s: &State, t: Theme, dark: bool, compact: bool) -> El {
                         .gap(12.)
                         .child(
                             col()
+                                .w(0.)
+                                .min_w(0.)
                                 .grow(1.)
                                 .gap(3.)
-                                .child(label(format!("{host}:{}", c.destination_port), 15., t.text))
-                                .child(label(
-                                    if c.chain.is_empty() {
-                                        format!("{} · {}", c.network, c.rule)
-                                    } else {
-                                        format!("{} · {}", c.network, c.chain.join(" / "))
-                                    },
-                                    14.,
-                                    t.text_secondary,
-                                )),
+                                .child(
+                                    label(format!("{host}:{}", c.destination_port), 15., t.text)
+                                        .w_full()
+                                        .elide_middle(),
+                                )
+                                .child(
+                                    label(
+                                        if c.chain.is_empty() {
+                                            format!("{} · {}", c.network, c.rule)
+                                        } else {
+                                            format!("{} · {}", c.network, c.chain.join(" / "))
+                                        },
+                                        14.,
+                                        t.text_secondary,
+                                    )
+                                    .w_full()
+                                    .elide_middle(),
+                                ),
                         )
                         .child(action("断开", t, move |s| {
                             dispatch(s, "断开连接", &Command::CloseConnection(id.clone()))
@@ -544,7 +563,10 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
         (width * 0.27).clamp(158., 238.)
     };
     let available = width - sidebar - 1.;
-    let compact = available < 492.;
+    let pad = (available * 0.046)
+        .clamp(14., 32.)
+        .max((available - PAGE_WIDTH) * 0.5);
+    let compact = available - 2. * pad < 448.;
     let header = if height < 480. { 46. } else { 56. };
     let item_height = (height * 0.073).clamp(34., 48.);
     let group_gap = ((height - 360.) / 16.).clamp(4., 16.);
@@ -614,15 +636,6 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
         }
         nav = nav.child(item);
     }
-    // Keep labels and values within scanning distance on wide displays.
-    let max_width = match s.page {
-        Overview => 880.,
-        Profiles | Settings => 680.,
-        _ => 1000.,
-    };
-    let pad = (available * 0.046)
-        .clamp(14., 32.)
-        .max((available - max_width) * 0.5);
     let status = match s.status {
         core_model::CoreState::Stopped => "已停止",
         core_model::CoreState::Starting => "启动中",
@@ -655,14 +668,7 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
                         s.page = Profiles;
                     })
                     .child(row().w(8.).h(8.).radius(4.).fill(indicator))
-                    .child(
-                        col()
-                            .w(0.)
-                            .grow(1.)
-                            .gap(4.)
-                            .child(heading(profile, t).w_full().elide_middle())
-                            .child(label(status, 12., t.text_secondary)),
-                    )
+                    .child(heading(profile, t).w(0.).grow(1.).elide_middle())
                     .child(icon(&NEXT, 13.).color(t.text_secondary)),
             );
     }
@@ -703,7 +709,7 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
         .px(pad)
         .pt(4.)
         .pb(22.)
-        .gap(14.);
+        .gap(SECTION_GAP);
     if let Some(prompt) = s.prompt {
         let (message, yes) = match prompt {
             crate::tray::Prompt::Exit => ("退出应用并停止内核？", "确认退出"),
@@ -756,22 +762,22 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
         .child(nav)
         .child(row().w(1.).h_full().fill(t.separator))
         .child(
-            col()
-                .grow(1.)
-                .min_w(0.)
-                .h_full()
-                .child(toolbar)
-                .child(body.child(match s.page {
-                    Overview | Profiles | Settings | Speed => content(s, t, dark, compact),
-                    Logs if s.logs.is_empty() => empty(&LOG, "暂无内核日志", t, height),
-                    Proxies | Connections if !s.status.is_running() => empty(
-                        if s.page == Proxies { &ROUTE } else { &WAVE },
-                        "本地代理已停止",
-                        t,
-                        height,
-                    ),
-                    _ => group(t).py(14.).child(content(s, t, dark, compact)),
-                })),
+            col().grow(1.).min_w(0.).h_full().child(toolbar).child(
+                body.child(
+                    match s.page {
+                        Overview | Profiles | Settings | Speed => content(s, t, dark, compact),
+                        Logs if s.logs.is_empty() => empty(&LOG, "暂无内核日志", t, height),
+                        Proxies | Connections if !s.status.is_running() => empty(
+                            if s.page == Proxies { &ROUTE } else { &WAVE },
+                            "本地代理已停止",
+                            t,
+                            height,
+                        ),
+                        _ => group(t).py(14.).child(content(s, t, dark, compact)),
+                    }
+                    .test_id("page-content"),
+                ),
+            ),
         )
 }
 fn empty(glyph: &'static Icon, title: &str, t: Theme, height: f32) -> El {
@@ -812,5 +818,77 @@ mod import_tests {
             crate::saved::display_name("https://example.org/key?token=secret"),
             "example.org"
         );
+    }
+}
+
+#[test]
+fn pages_share_bounds_and_keep_controls_inside() {
+    for width in [420., 736., 1440.] {
+        let mut expected = None;
+        for (page, name, _) in PAGES {
+            let long = "测试节点".repeat(30);
+            let mut state = State {
+                page,
+                status: core_model::CoreState::Running,
+                imported: true,
+                has_backup: true,
+                profile: Some(long.clone()),
+                names: vec![long.clone()],
+                ..Default::default()
+            };
+            state.logs.push_back(core_model::LogEntry {
+                level: core_model::LogLevel::Info,
+                payload: long.clone(),
+            });
+            state.proxies.push(
+                serde_json::from_value(
+                    serde_json::json!({"name":long,"type":"Selector","now":long,"all":[long]}),
+                )
+                .unwrap(),
+            );
+            let mut rt =
+                rune::Runtime::new(state, render, (width, 1100.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            let elements = rt.elements();
+            let body = elements
+                .iter()
+                .position(|e| e.test_id.as_deref() == Some("page-content"))
+                .unwrap();
+            let [left, _, w, _] = elements[body].rect;
+            assert_eq!(
+                *expected.get_or_insert((left, w)),
+                (left, w),
+                "{name} at {width}"
+            );
+            assert!(w <= PAGE_WIDTH + 0.1);
+            if page == Profiles {
+                let bounds = |key: &str| {
+                    elements[body + 1..]
+                        .iter()
+                        .find(|el| el.key.as_deref() == Some(key))
+                        .unwrap()
+                        .rect
+                };
+                let [x, _, full, _] = bounds("保存并应用");
+                let first = bounds("更新");
+                let middle = bounds("恢复上一版");
+                let last = bounds("恢复直连");
+                assert!((x - left - CARD_INSET).abs() < 0.1);
+                assert!((x - first[0]).abs() < 0.1);
+                assert!((first[2] - middle[2]).abs() < 0.1);
+                assert!((first[2] - last[2]).abs() < 0.1);
+                assert!((last[0] + last[2] - x - full).abs() < 0.1);
+            }
+            for e in &elements[body + 1..] {
+                let [x, _, size, _] = e.rect;
+                assert!(
+                    x >= left - 0.1 && x + size <= left + w + 0.1,
+                    "{name} at {width}: {:?} {:?} {:?} outside {left} + {w}",
+                    e.key,
+                    e.text,
+                    e.rect
+                );
+            }
+        }
     }
 }

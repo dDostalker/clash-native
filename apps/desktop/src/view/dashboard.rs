@@ -104,15 +104,6 @@ fn plot(s: &State, t: Theme, dark: bool, compact: bool) -> El {
     )
 }
 
-fn tile(t: Theme) -> El {
-    col()
-        .px(14.)
-        .py(14.)
-        .gap(7.)
-        .radius(10.)
-        .fill(t.card)
-        .border(1., t.card_border)
-}
 pub(super) fn overview(s: &State, t: Theme, dark: bool, compact: bool) -> El {
     let data = s.snapshot.as_ref().map(|v| &v.connections);
     let mut modes = row()
@@ -139,7 +130,9 @@ pub(super) fn overview(s: &State, t: Theme, dark: bool, compact: bool) -> El {
         };
         modes = modes.child(item.w(0.).grow(1.));
     }
-    let controls = tile(t)
+    let controls = group(t)
+        .py(14.)
+        .gap(7.)
         .child(
             row()
                 .center_y()
@@ -165,7 +158,9 @@ pub(super) fn overview(s: &State, t: Theme, dark: bool, compact: bool) -> El {
         ))
         .child(divider(t))
         .child(link("节点测速", "查看测速", "", Speed, t));
-    let info = tile(t)
+    let info = group(t)
+        .py(14.)
+        .gap(7.)
         .child(
             row()
                 .center_y()
@@ -189,7 +184,7 @@ pub(super) fn overview(s: &State, t: Theme, dark: bool, compact: bool) -> El {
                 &data
                     .filter(|v| v.memory > 0)
                     .map(|v| bytes(v.memory))
-                    .unwrap_or_else(|| "—".into()),
+                    .unwrap_or_default(),
                 t,
             )
             .h(28.),
@@ -201,7 +196,7 @@ pub(super) fn overview(s: &State, t: Theme, dark: bool, compact: bool) -> El {
             &if s.status.is_running() && !s.proxy_error {
                 s.proxies.len().to_string()
             } else {
-                "—".into()
+                String::new()
             },
             Proxies,
             t,
@@ -213,7 +208,7 @@ pub(super) fn overview(s: &State, t: Theme, dark: bool, compact: bool) -> El {
             .child(controls.w(0.).grow(1.))
             .child(info.w(0.).grow(1.))
     };
-    let mut dashboard = col().w_full().gap(12.);
+    let mut dashboard = section();
     if crate::proxy::SUPPORTED {
         let running = s.status.is_running();
         let mut controls = row().w_full().center_y().gap(12.);
@@ -248,5 +243,5 @@ pub(super) fn overview(s: &State, t: Theme, dark: bool, compact: bool) -> El {
     }
     dashboard
         .child(plot(s, t, dark, compact))
-        .child(bottom.w_full().gap(12.))
+        .child(bottom.w_full().gap(SECTION_GAP))
 }
