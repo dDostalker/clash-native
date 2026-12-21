@@ -1,4 +1,4 @@
-use crate::{State, view::Page};
+use crate::State;
 use rune::{AppHandle, CloseResponse, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx};
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +21,6 @@ impl CloseAction {
 }
 
 pub fn close(s: &mut State, tx: &mut Tx) -> CloseResponse {
-    s.reveal_url = false;
     s.prompt = None;
     match s.prefs.close_action.effective(s.tray_shown) {
         CloseAction::Tray => return CloseResponse::Close,
@@ -89,7 +88,6 @@ pub fn quit(s: &mut State, tx: &mut Tx) {
 #[derive(Default)]
 pub struct Controller {
     color: Option<IconColor>,
-    menu: Vec<TrayItem>,
     tooltip: String,
     last_update: Option<std::time::Instant>,
     startup: Option<std::time::Instant>,
@@ -153,59 +151,24 @@ fn menu(s: &State) -> Vec<TrayItem> {
         ("global", "全局", Mode::Global),
         ("direct", "直连", Mode::Direct),
     ];
-    let groups: Vec<_> =
-        s.proxies
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.kind.eq_ignore_ascii_case("selector") && !p.all.is_empty())
-            .map(|(i, p)| {
-                I::submenu(
-                    &p.name,
-                    p.all.iter().enumerate().map(|(j, n)| {
-                        I::check(format!("node-{i}-{j}"), n, p.now.as_ref() == Some(n))
-                    }),
-                )
-            })
-            .collect();
-    let profiles = s
-        .names
-        .iter()
-        .enumerate()
-        .map(|(i, n)| I::check(format!("profile-{i}"), n, s.saved && s.active == Some(i)));
     vec![
-        I::action("open", format!("Clash Native · {}", status(s).0)),
         I::action("show", "打开主窗口"),
+        if running {
+            I::action("stop", "停止内核")
+        } else {
+            I::action("start", "启动内核").enabled(s.status == CoreState::Stopped)
+        },
         I::Separator,
         I::check("proxy", "系统代理", s.system_proxy)
             .enabled(supported && (running || s.system_proxy)),
         I::check("tun", "TUN 模式", s.tun).enabled(supported && running),
-        I::submenu("复制终端代理", SHELLS.map(|(id, name)| I::action(id, name))),
-        I::check("lan", "允许局域网", s.prefs.allow_lan).enabled(running),
         I::submenu(
             "代理模式",
             modes.map(|(id, name, m)| I::check(id, name, s.mode == Some(m))),
         )
         .enabled(running),
-        if groups.is_empty() {
-            I::action("nodes", "策略组与节点")
-        } else {
-            I::submenu("切换节点", groups).enabled(running)
-        },
-        if s.names.is_empty() {
-            I::action("profiles", "导入配置")
-        } else {
-            I::submenu("切换配置", profiles)
-        },
-        I::Separator,
-        I::action("speed", "节点测速"),
-        I::action("update", "更新配置").enabled(s.imported),
-        if running {
-            I::action("restart", "重启内核")
-        } else {
-            I::action("start", "启动内核").enabled(s.status == CoreState::Stopped)
-        },
-        I::action("stop", "停止内核").enabled(running),
-        I::action("settings", "设置"),
+        I::submenu("复制终端代理", SHELLS.map(|(id, name)| I::action(id, name))),
+        I::check("lan", "允许局域网", s.prefs.allow_lan).enabled(running),
         I::Separator,
         I::action("quit", "退出 Clash Native"),
     ]
@@ -223,7 +186,7 @@ pub fn refresh(s: &mut State) {
     if s.tray.color != Some(color) && tray.set_icon(icon(color)).is_ok() {
         s.tray.color = Some(color);
     }
-    s.tray.menu = menu(s);
+    tray.set_menu(menu(s));
     update_text(s, &tray, true);
 }
 
@@ -256,7 +219,7 @@ fn update_text(s: &mut State, tray: &Tray, force: bool) {
             .split_once("  ↑")
             .map_or(String::new(), |(_, rates)| format!("↑{rates}")),
     );
-    let mut tip = title.clone();
+    let mut tip = title;
     if let Some(node) = s
         .proxies
         .iter()
@@ -280,10 +243,6 @@ fn update_text(s: &mut State, tray: &Tray, force: bool) {
     if force || tip != s.tray.tooltip {
         tray.set_tooltip(&tip);
         s.tray.tooltip = tip;
-        if let Some(first) = s.tray.menu.first_mut() {
-            *first = TrayItem::action("open", title);
-            tray.set_menu(s.tray.menu.clone());
-        }
     }
 }
 
@@ -297,24 +256,7 @@ fn command(s: &State, id: &str) -> Option<Command> {
         "global" => Command::Mode(Mode::Global),
         "start" => Command::Start,
         "stop" => Command::Stop,
-        "restart" => Command::Restart,
-        "update" => Command::Update,
-        _ if id.starts_with("profile-") => {
-            let i = id.strip_prefix("profile-")?.parse::<usize>().ok()?;
-            s.names.get(i)?;
-            Command::Choose(i)
-        }
-        _ => {
-            let (i, j) = id.strip_prefix("node-")?.split_once('-')?;
-            let group = s.proxies.get(i.parse::<usize>().ok()?)?;
-            if !group.kind.eq_ignore_ascii_case("selector") {
-                return None;
-            }
-            Command::Select(
-                group.name.clone(),
-                group.all.get(j.parse::<usize>().ok()?)?.clone(),
-            )
-        }
+        _ => return None,
     })
 }
 
@@ -350,7 +292,6 @@ pub fn install(ui: AppHandle<State>, hidden: bool) -> Option<Rc<Tray>> {
                     && s.tray_shown
                     && s.prompt.is_none()
                 {
-                    s.reveal_url = false;
                     window.hide();
                 } else if let Some(token) = token {
                     window.activate(token)
@@ -381,17 +322,7 @@ pub fn install(ui: AppHandle<State>, hidden: bool) -> Option<Rc<Tray>> {
                         s.prompt = Some(Prompt::Lan);
                         window.open();
                     }
-                    "open" | "show" => window.open(),
-                    "settings" | "speed" | "nodes" | "profiles" => {
-                        s.reveal_url = false;
-                        s.page = match id.as_str() {
-                            "settings" => Page::Settings,
-                            "speed" => Page::Speed,
-                            "nodes" => Page::Proxies,
-                            _ => Page::Profiles,
-                        };
-                        window.open();
-                    }
+                    "show" => window.open(),
                     _ => {
                         if let Some(cmd) = command(s, &id) {
                             view::dispatch(s, "执行托盘操作", &cmd);
@@ -427,36 +358,34 @@ fn missing_host_never_strands_a_window() {
 }
 
 #[test]
-fn menu_routes_only_valid_selections() {
+fn tray_tracks_running_state() {
     let mut s = State::default();
-    s.names.push("本地".into());
-    s.proxies.push(
-        serde_json::from_str(
-            r#"{"name":"组","type":"Selector","now":"香港","all":["香港","东京"]}"#,
-        )
-        .unwrap(),
+    let items = menu(&s);
+    assert!(items.iter().any(|item| matches!(item,
+        TrayItem::Submenu { label, items, .. }
+            if label == "复制终端代理" && items.len() == SHELLS.len()
+    )));
+    assert!(
+        items
+            .iter()
+            .any(|i| matches!(i,TrayItem::Action{id,enabled:true,..} if id=="start"))
     );
-    assert!(matches!(command(&s,"node-0-1"),Some(Command::Select(g,n)) if g=="组" && n=="东京"));
-    assert!(command(&s, "node-0-2").is_none());
-    assert!(command(&s, "profile-1").is_none());
-    assert!(matches!(command(&s, "profile-0"), Some(Command::Choose(0))));
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(item, TrayItem::Check{id, enabled:false,..} if id=="lan"))
+    );
     assert!(matches!(
         command(&s, "global"),
         Some(Command::Mode(Mode::Global))
     ));
-    s.proxies[0].kind = "URLTest".into();
-    assert!(command(&s, "node-0-0").is_none());
-}
-
-#[test]
-fn tray_tracks_running_state() {
-    let mut s = State::default();
+    assert!(command(&s, "profile-0").is_none());
+    s.status = CoreState::Running;
     assert!(
         menu(&s)
             .iter()
-            .any(|i| matches!(i,TrayItem::Check{id,enabled:false,..} if id=="lan"))
+            .any(|i| matches!(i,TrayItem::Action{id,enabled:true,..} if id=="stop"))
     );
-    s.status = CoreState::Running;
     assert_eq!(status(&s).1, Solid(BLUE));
     s.system_proxy = true;
     let proxy_color = status(&s).1;
