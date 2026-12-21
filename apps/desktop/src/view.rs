@@ -114,8 +114,11 @@ pub(crate) fn dispatch(s: &mut State, name: &'static str, cmd: &Command) {
     if s.pending.is_some() {
         return;
     }
-    if matches!(cmd, Command::Preview(_) | Command::Import(..)) {
-        let source = super::import::normalize(&s.input.text);
+    let command = if let Command::Import(input) = cmd {
+        let source = super::import::normalize(input);
+        if source.trim().is_empty() {
+            return;
+        }
         if s.online && !source.starts_with("https://") {
             s.error = Some("请粘贴以 https:// 开头的订阅链接".into());
             return;
@@ -124,23 +127,12 @@ pub(crate) fn dispatch(s: &mut State, name: &'static str, cmd: &Command) {
             s.error = Some("本地文件仅支持路径，请切换到在线订阅后粘贴链接".into());
             return;
         }
-        s.reveal_url = false;
-    }
-    if matches!(cmd, Command::Tool(_)) {
-        s.settings.message = None;
-    }
-    let command = match cmd {
-        Command::Preview(_) => Command::Preview(super::import::normalize(&s.input.text)),
-        Command::Import(..) => {
-            let source = super::import::normalize(&s.input.text);
-            let checked = s
-                .preview
-                .as_ref()
-                .filter(|p| p.source == source)
-                .map(|p| p.config.clone());
-            Command::Import(source, checked)
+        Command::Import(source)
+    } else {
+        if matches!(cmd, Command::Tool(_)) {
+            s.settings.message = None;
         }
-        other => other.clone(),
+        cmd.clone()
     };
     if s.commands
         .as_ref()
@@ -204,7 +196,6 @@ fn link(name: &'static str, key: &'static str, value: &str, page: Page, t: Theme
         .gap(7.)
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             tx.instant();
-            s.reveal_url = false;
             s.page = page;
         })
         .child(icon(&NEXT, 13.).color(t.text_secondary))
@@ -255,53 +246,57 @@ fn switch(name: &'static str, on: bool, enabled: bool, command: Command, t: Them
 fn heading(name: &str, t: Theme) -> El {
     text(name.to_owned()).font(ui_font(15., 600.)).color(t.text)
 }
-fn profiles(s: &State, t: Theme, dark: bool, compact: bool) -> El {
-    let c = importer::render(s, t, dark, compact);
-    let mut current = group(t).py(16.).gap(14.).child(
-        row()
-            .w_full()
-            .center_y()
-            .gap(9.)
-            .child(icon(&FILE, 20.).color(blue()))
-            .child(
-                heading(s.profile.as_deref().unwrap_or("内置直连"), t)
-                    .w(0.)
-                    .grow(1.)
-                    .elide_middle(),
-            )
-            .child(label(
-                if s.saved {
-                    "已保存"
-                } else if s.imported {
-                    "临时"
-                } else {
-                    ""
-                },
-                14.,
-                t.text_secondary,
-            )),
-    );
-    if s.imported {
-        let mut actions = row().gap(8.).child(button("更新", Command::Update, t));
-        if s.has_backup {
-            actions = actions.child(button("恢复上一版", Command::RestoreBackup, t));
-        }
-        current = current.child(actions.child(button("恢复直连", Command::Reset, t)));
-        if !s.saved {
-            current = current
-                .child(button("保存到本机", Command::Save, t))
-                .child(label(
-                    "链接和节点凭据将以明文保存在本机",
-                    14.,
-                    t.text_secondary,
-                ));
-        }
-    }
-    let mut pane = col()
+glyph!(SAVED, "M4 3h13l4 4v14H3V3z M8 3v6h8V3 M8 16l3 3 6-6");
+glyph!(ACTIVE, "M4 12l5 5L20 6");
+glyph!(FOLDER, "M3 18V4h7l2 3h8v4 M3 20l3-9h16l-3 9z");
+
+fn status_icon(glyph: &'static Icon, name: &'static str, color: Color) -> El {
+    row()
+        .center()
+        .w(24.)
+        .h(24.)
+        .label(name)
+        .help(name)
+        .child(icon(glyph, 18.).color(color))
+}
+
+fn profiles(s: &State, t: Theme, compact: bool) -> El {
+    let c = importer::render(s, t);
+    let mut title = row()
         .w_full()
-        .gap(16.)
-        .child(group(t).py(18.).child(c))
-        .child(current);
+        .center_y()
+        .gap(9.)
+        .child(icon(&FILE, 20.).color(blue()))
+        .child(
+            heading(s.profile.as_deref().unwrap_or("内置直连"), t)
+                .w(0.)
+                .min_w(0.)
+                .grow(1.)
+                .elide_middle(),
+        );
+    if s.saved {
+        title = title.child(status_icon(&SAVED, "已保存", blue()));
+    }
+    let mut current = group(t).py(14.).gap(12.).child(title);
+    if s.imported {
+        let item = |name, cmd| {
+            let btn = button(name, cmd, t).h(34.);
+            if compact {
+                btn.w_full()
+            } else {
+                btn.w(0.).grow(1.)
+            }
+        };
+        let mut actions = (if compact { col() } else { row() })
+            .w_full()
+            .gap(8.)
+            .child(item("更新", Command::Update));
+        if s.has_backup {
+            actions = actions.child(item("恢复上一版", Command::RestoreBackup));
+        }
+        current = current.child(actions.child(item("恢复直连", Command::Reset)));
+    }
+    let mut pane = section().child(group(t).py(14.).child(c)).child(current);
     if !s.names.is_empty() {
         let mut library = group(t).py(14.).gap(10.).child(heading("已保存的配置", t));
         for (i, name) in s.names.iter().enumerate() {
@@ -316,7 +311,7 @@ fn profiles(s: &State, t: Theme, dark: bool, compact: bool) -> El {
                     .child(button("确认删除", Command::Forget(i), t));
             } else {
                 if s.saved && s.active == Some(i) {
-                    item = item.child(label("使用中", 14., blue()));
+                    item = item.child(status_icon(&ACTIVE, "使用中", blue()));
                 } else {
                     item = item
                         .child(button("切换", Command::Choose(i), t).key(format!("choose-{i}")));
@@ -335,7 +330,7 @@ fn content(s: &State, t: Theme, dark: bool, compact: bool) -> El {
     let mut list = section();
     match s.page {
         Overview => return dashboard::overview(s, t, dark, compact),
-        Profiles => return profiles(s, t, dark, compact),
+        Profiles => return profiles(s, t, compact),
         Settings => {
             let mut options = row().w_full().gap(10.);
             for (name, value) in [
@@ -581,7 +576,6 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
             .radius(8.)
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 tx.instant();
-                s.reveal_url = false;
                 s.page = page;
             })
             .child(
@@ -774,30 +768,26 @@ fn empty(glyph: &'static Icon, title: &str, t: Theme, height: f32) -> El {
 mod import_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn only_apply_preview_for_matching_source() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("test.yaml");
-        std::fs::write(&file, "rules: ['MATCH,DIRECT']").unwrap();
-        let source = file.to_str().unwrap().to_owned();
+    #[test]
+    fn save_and_apply_validates_and_normalizes_source() {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut state = State {
             commands: Some(tx),
-            preview: Some(
-                crate::import::Preview::read(source.clone(), dir.path())
-                    .await
-                    .unwrap(),
-            ),
+            online: true,
             ..Default::default()
         };
-        state.input.text = source;
-        let cmd = Command::Import(String::new(), None);
-        dispatch(&mut state, "应用预览", &cmd);
-        assert!(matches!(rx.try_recv(), Ok(Command::Import(_, Some(_)))));
-        state.pending = None;
-        state.input.text = "different.yaml".into();
-        dispatch(&mut state, "导入并应用", &cmd);
-        assert!(matches!(rx.try_recv(), Ok(Command::Import(_, None))));
+        for input in ["", "http://example.org", "/tmp/file.yaml"] {
+            dispatch(&mut state, "保存并应用", &Command::Import(input.into()));
+            assert!(rx.try_recv().is_err());
+        }
+        dispatch(
+            &mut state,
+            "保存并应用",
+            &Command::Import(" HTTPS://example.org/key ".into()),
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(Command::Import(src)) if src == "https://example.org/key")
+        );
         assert_eq!(
             crate::saved::display_name("https://example.org/key?token=secret"),
             "example.org"

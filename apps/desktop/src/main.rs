@@ -25,8 +25,7 @@ enum Command {
     Start,
     Stop,
     Restart,
-    Preview(String),
-    Import(String, Option<std::sync::Arc<core_model::EffectiveConfig>>),
+    Import(String),
     Reset,
     Mode(Mode),
     DesktopProxy(bool),
@@ -34,7 +33,6 @@ enum Command {
     Lan(bool),
     Login(bool),
     Stopped,
-    Save,
     Update,
     RestoreBackup,
     Forget(usize),
@@ -78,8 +76,6 @@ struct State {
     input: rune::TextEdit,
     other_input: rune::TextEdit,
     online: bool,
-    reveal_url: bool,
-    preview: Option<import::Preview>,
     profile: Option<String>,
     commands: Option<mpsc::Sender<Command>>,
     status: CoreState,
@@ -452,18 +448,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
                 continue;
             }
-            if let Command::Preview(input) = command {
-                let result = runtime.block_on(import::Preview::read(input, dir.path()));
-                ui.update(move |s, _| {
-                    s.pending = None;
-                    s.preview = None;
-                    match result {
-                        Ok(preview) => s.preview = Some(preview),
-                        Err(error) => s.error = Some(error.to_string()),
-                    }
-                });
-                continue;
-            }
             if let Command::Delay(nodes, url, cancel) = command {
                 runtime.spawn(latency::measure(
                     core.clone(),
@@ -475,18 +459,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ));
                 continue;
             }
+            let mut applied = false;
             let result: core_model::Result<()> = runtime.block_on(async {
                 match &command {
-                    Command::Save => {
-                        if let Some(src) = &source {
-                            let lib = library
-                                .as_mut()
-                                .map_err(|e| core_model::CoreError::other(e))?;
-                            saved::save(lib, src, &config, &selections, patch.as_ref())?;
-                            persisted = true;
-                        }
-                        return Ok(());
-                    }
                     Command::Forget(i) => {
                         let lib = library.as_mut().map_err(core_model::CoreError::other)?;
                         let current = lib.active() == Some(*i);
@@ -553,10 +528,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         chosen_source = Some(src);
                         Some(cfg)
                     }
-                    Command::Import(input, preview) => Some(match preview {
-                        Some(config) => (**config).clone(),
-                        None => import::load(input, dir.path(), 7890).await?,
-                    }),
+                    Command::Import(input) => {
+                        let lib = library.as_ref().map_err(core_model::CoreError::other)?;
+                        if let Some(i) = lib.sources().position(|src| src == input) {
+                            chosen_patch =
+                                lib.patch(i)?.as_deref().map(kernel::patch).transpose()?;
+                        }
+                        Some(import::load(input, dir.path(), 7890).await?)
+                    }
                     Command::Reset => Some(builtin.clone()),
                     Command::RestoreBackup if persisted => {
                         let file = library
@@ -605,11 +584,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             core_model::CoreError::Other("应用失败，请检查配置".into())
                         })?;
                     }
+                    if let Command::Import(input) = &command {
+                        let lib = library.as_mut().map_err(core_model::CoreError::other)?;
+                        let choices = lib.for_source(input);
+                        if let Err(err) =
+                            saved::save(lib, input, &next, &choices, chosen_patch.as_ref())
+                        {
+                            if running {
+                                let previous =
+                                    network::overlay(&config, tun, mode, prefs, patch.as_ref())?;
+                                core.reload(previous).await.map_err(|_| {
+                                    core_model::CoreError::other(
+                                        "保存失败，未能恢复原配置，请重启内核",
+                                    )
+                                })?;
+                            }
+                            return Err(core_model::CoreError::other(format!("保存失败 · {err}")));
+                        }
+                        source = Some(input.clone());
+                        selections = choices;
+                        persisted = true;
+                    }
                     if !keep_patch {
                         patch = chosen_patch;
                         patch_name = patch.as_ref().map(|_| "已保存的覆盖".to_owned());
                     }
                     config = next;
+                    applied = true;
                     profile_dns = kernel::profile_dns(&config, patch.as_ref());
                     match &command {
                         Command::Choose(i) => {
@@ -621,14 +622,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .map_err(core_model::CoreError::other)?
                                 .choose(Some(*i))?;
                             persisted = true;
-                        }
-                        Command::Import(input, _) => {
-                            source = Some(input.trim().to_owned());
-                            selections = library
-                                .as_ref()
-                                .map(|lib| lib.for_source(input.trim()))
-                                .unwrap_or_default();
-                            persisted = false;
                         }
                         Command::Reset => {
                             source = None;
@@ -704,7 +697,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 selection_error = Some(format!("节点已切换，保存失败 · {e}"));
             }
             let proxies = if status.is_running()
-                && result.is_ok()
+                && (result.is_ok() || applied)
                 && matches!(
                     command,
                     Command::Select(..)
@@ -771,15 +764,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let imported = source.is_some();
             let current_patch = patch_name.clone();
             let has_backup = persisted && library.as_ref().is_ok_and(|lib| lib.backup().is_some());
-            let clear = result.is_ok()
-                && matches!(
-                    command,
-                    Command::Choose(_)
-                        | Command::Import(..)
-                        | Command::Reset
-                        | Command::Update
-                        | Command::RestoreBackup
-                );
             ui.update(move |s, _| {
                 if let Some(proxies) = proxies {
                     s.set_proxies(proxies);
@@ -797,7 +781,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 s.settings.profile_dns = profile_dns;
                 s.settings.patch = current_patch;
                 s.has_backup = has_backup;
-                if clear {
+                if applied {
                     s.latency.reset();
                     s.speed.reset_nodes();
                     s.group = None;
@@ -807,10 +791,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 s.tun = tun && status.is_running();
                 s.mode = mode;
                 s.profile = Some(name);
-                if clear {
+                if applied {
                     s.input = Default::default();
-                    s.reveal_url = false;
-                    s.preview = None;
                 }
                 s.status = status;
                 s.pending = None;

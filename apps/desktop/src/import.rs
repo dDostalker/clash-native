@@ -54,40 +54,6 @@ impl SubscriptionFetcher for Downloader {
     }
 }
 
-pub struct Preview {
-    pub source: String,
-    pub config: std::sync::Arc<EffectiveConfig>,
-    pub counts: [usize; 4],
-}
-
-impl Preview {
-    pub async fn read(source: String, dir: &Path) -> Result<Self> {
-        let config = load(&source, dir, 7890).await?;
-        let map = profile_engine::parse_config(&config.yaml)
-            .map_err(|_| CoreError::other("无法读取配置摘要"))?;
-        let count = |key: &str| {
-            map.get(key)
-                .and_then(|v| v.as_sequence())
-                .map_or(0, Vec::len)
-        };
-        let providers = map
-            .get("proxy-providers")
-            .and_then(|v| v.as_mapping())
-            .map_or(0, |m| m.len());
-        let counts = [
-            count("proxies"),
-            providers,
-            count("proxy-groups"),
-            count("rules"),
-        ];
-        Ok(Self {
-            source,
-            config: config.into(),
-            counts,
-        })
-    }
-}
-
 pub fn normalize(input: &str) -> String {
     let raw = input.trim();
     let raw = ['"', '\'']
@@ -241,15 +207,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preview_keeps_checked_snapshot() {
+    async fn local_import_reads_current_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("配置 文件.yaml");
         std::fs::write(&path, "\u{feff}rules: ['MATCH,REJECT']").unwrap();
         let source = path.to_str().unwrap();
-        let preview = Preview::read(source.into(), dir.path()).await.unwrap();
+        let first = load(source, dir.path(), 7890).await.unwrap();
         std::fs::write(&path, "rules: ['MATCH,DIRECT']").unwrap();
-        assert_eq!(preview.counts, [0, 0, 0, 1]);
-        assert!(preview.config.yaml.contains("MATCH,REJECT"));
+        assert!(first.yaml.contains("MATCH,REJECT"));
         assert!(
             load(source, dir.path(), 7890)
                 .await
