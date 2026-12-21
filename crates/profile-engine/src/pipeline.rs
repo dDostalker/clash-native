@@ -128,7 +128,7 @@ impl Default for CoreSettings {
     fn default() -> Self {
         Self {
             mode: Mode::Rule,
-            log_level: LogLevel::Info,
+            log_level: Self::DEFAULT_LOG_LEVEL,
             mixed_port: Some(7890),
             allow_lan: false,
             bind_address: "*".into(),
@@ -143,6 +143,8 @@ impl Default for CoreSettings {
 }
 
 impl CoreSettings {
+    pub const DEFAULT_LOG_LEVEL: LogLevel = LogLevel::Warning;
+
     /// What opens a port, serves files or controls the core. Only the app
     /// sets these; a profile's values are dropped.
     const OWNED_KEYS: [&'static str; 12] = [

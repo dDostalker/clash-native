@@ -98,7 +98,7 @@ impl Default for Preferences {
             concurrency: 4,
             timeout_secs: 5,
             rounds: 1,
-            level: LogLevel::Info,
+            level: profile_engine::CoreSettings::DEFAULT_LOG_LEVEL,
             capacity: 200,
         }
     }
@@ -210,6 +210,7 @@ fn preferences_round_trip_and_validation() {
     let mut p = Preferences::load(&path).unwrap();
     assert_eq!(p.capacity, 200);
     assert_eq!(p.port, 7891);
+    assert_eq!(p.level, LogLevel::Warning);
     p.mode = Mode::Global;
     p.dark = Some(true);
     p.level = LogLevel::Debug;
