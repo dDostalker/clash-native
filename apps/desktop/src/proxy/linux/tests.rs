@@ -116,3 +116,26 @@ fn termination_and_kill_recovery() {
         }
     }
 }
+
+#[test]
+fn watchdog_restores_while_worker_is_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut desktop = proxy(dir.path());
+    desktop.enable(18999).unwrap();
+    let path = desktop.path().unwrap();
+    let app = rune::App::new(rune::AppSpec::new(
+        "watchdog-test",
+        (420., 548.),
+        crate::State::default,
+        crate::view::render,
+    ));
+    let core = std::sync::Arc::new(crate::InProcessCore::new(dir.path()));
+    let (shared, guard) = crate::watchdog::start(desktop, core, app.handle()).unwrap();
+    let start = Instant::now();
+    while shared.active() && start.elapsed() < Duration::from_secs(6) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!shared.active());
+    assert!(!path.exists());
+    drop(guard);
+}

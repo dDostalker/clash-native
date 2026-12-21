@@ -14,6 +14,7 @@ use core_clash::InProcessCore;
 use core_model::{CoreController, CoreEvent, CoreState, Mode, ProfileRef};
 use profile_engine::{CoreSettings, Input, OverrideSet};
 mod view;
+mod watchdog;
 use rune::{App, AppHandle, AppSpec};
 use std::sync::mpsc;
 
@@ -330,7 +331,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         CoreEvent::Running(_) => {}
     }));
+    let (desktop, watchdog) = watchdog::start(desktop, core.clone(), ui.clone())?;
+    let emergency_proxy = desktop.clone();
     let worker = std::thread::spawn(move || -> core_model::Result<()> {
+        let _watchdog = watchdog;
         let mut tun = false;
         let login = rune::login_item_status();
         ui.update(move |s, _| s.login = Some(login));
@@ -817,6 +821,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.run()));
     drop(tray);
     let _ = tx.send(Command::Quit);
+    // The worker may still be waiting for a download or a controller reply.
+    if let Err(error) = emergency_proxy.restore() {
+        eprintln!("系统代理恢复失败：{error}");
+    }
     let cleanup = worker.join();
     if let Err(payload) = result {
         std::panic::resume_unwind(payload);
