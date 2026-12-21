@@ -1,4 +1,5 @@
 mod logs;
+pub(crate) use titlebar::TITLE_HEIGHT;
 mod traffic;
 use super::{Command, State};
 use rune::{
@@ -42,6 +43,7 @@ mod proxies;
 mod settings;
 pub(crate) use settings::SettingsState;
 mod speed;
+mod titlebar;
 pub(crate) use speed::SpeedControls;
 glyph!(
     GAUGE,
@@ -554,8 +556,19 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
     t.bg = oklch(if dark { 0.245 } else { 0.973 }, 0.003, 260.);
     t.card = oklch(if dark { 0.293 } else { 0.998 }, 0.003, 260.);
     t.card_border = oklch(if dark { 0.36 } else { 0.893 }, 0.004, 260.);
-    let rail = oklch(if dark { 0.218 } else { 0.934 }, 0.008, 267.);
     let (width, height) = cx.window_size();
+    let remaining = (height - TITLE_HEIGHT - 1.).max(0.);
+    col()
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .child(titlebar::render(t, cx.is_maximized(), cx.is_full_screen()))
+        .child(divider(t))
+        .child(workspace(s, t, dark, width, remaining).h(remaining))
+}
+
+fn workspace(s: &State, t: Theme, dark: bool, width: f32, height: f32) -> El {
+    let rail = oklch(if dark { 0.218 } else { 0.934 }, 0.008, 267.);
     let narrow = width < 548.;
     let sidebar = if narrow {
         64.
@@ -574,21 +587,12 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
         .w(sidebar)
         .h_full()
         .px(10.)
-        .pt(if narrow { 10. } else { 0. })
+        .pt(10.)
         .pb(12.)
         .gap(5.)
         .scroll(ScrollSpec::default())
         .key("sidebar")
         .fill(rail);
-    if !narrow {
-        nav = nav.child(
-            row()
-                .h(header)
-                .px(10.)
-                .center_y()
-                .child(text("Clash Native").font(ui_font(16., 620.)).color(t.text)),
-        );
-    }
     let mut title = "";
     for (page, name, glyph) in PAGES {
         if matches!(page, Connections | Settings) {

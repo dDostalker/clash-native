@@ -229,6 +229,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         State::default,
         view::render,
     ))
+    .titlebar(
+        rune::Titlebar::new(view::TITLE_HEIGHT)
+            .own_frame(true)
+            .controls(false),
+    )
     .on_close_request(tray::close)
     .release_gpu_when_closed();
     let (tx, rx) = mpsc::channel();
