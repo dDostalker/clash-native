@@ -360,7 +360,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if persisted {
                         library
                             .as_mut()
-                            .map_err(|e| core_model::CoreError::other(e))?
+                            .map_err(core_model::CoreError::other)?
                             .set_patch(saved::patch_yaml(next.as_ref())?.as_deref())?;
                     }
                     patch = next;
@@ -488,9 +488,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return Ok(());
                     }
                     Command::Forget(i) => {
-                        let lib = library
-                            .as_mut()
-                            .map_err(|e| core_model::CoreError::other(e))?;
+                        let lib = library.as_mut().map_err(core_model::CoreError::other)?;
                         let current = lib.active() == Some(*i);
                         lib.remove(*i)?;
                         if current {
@@ -549,9 +547,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut chosen_patch = None;
                 let next = match &command {
                     Command::Choose(i) => {
-                        let lib = library
-                            .as_ref()
-                            .map_err(|e| core_model::CoreError::other(e))?;
+                        let lib = library.as_ref().map_err(core_model::CoreError::other)?;
                         let (src, cfg, changes) = saved::load(lib, *i, dir.path())?;
                         chosen_patch = changes;
                         chosen_source = Some(src);
@@ -622,7 +618,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             persisted = false;
                             library
                                 .as_mut()
-                                .map_err(|e| core_model::CoreError::other(e))?
+                                .map_err(core_model::CoreError::other)?
                                 .choose(Some(*i))?;
                             persisted = true;
                         }
@@ -644,9 +640,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Command::Update | Command::RestoreBackup if persisted => {
                             persisted = false;
-                            let lib = library
-                                .as_mut()
-                                .map_err(|e| core_model::CoreError::other(e))?;
+                            let lib = library.as_mut().map_err(core_model::CoreError::other)?;
                             let src = source
                                 .as_deref()
                                 .ok_or_else(|| core_model::CoreError::other("当前配置不存在"))?;
@@ -701,12 +695,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
             let mut selection_error = None;
-            if persisted && result.is_ok() && matches!(command, Command::Select(..)) {
-                if let Ok(lib) = &mut library {
-                    if let Err(e) = lib.remember(&selections) {
-                        selection_error = Some(format!("节点已切换，保存失败 · {e}"));
-                    }
-                }
+            if persisted
+                && result.is_ok()
+                && matches!(command, Command::Select(..))
+                && let Ok(lib) = &mut library
+                && let Err(e) = lib.remember(&selections)
+            {
+                selection_error = Some(format!("节点已切换，保存失败 · {e}"));
             }
             let proxies = if status.is_running()
                 && result.is_ok()
@@ -789,10 +784,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(proxies) = proxies {
                     s.set_proxies(proxies);
                 }
-                if let Some(connections) = connections {
-                    if let (Some(snapshot), Ok(connections)) = (&mut s.snapshot, connections) {
-                        snapshot.connections = connections;
-                    }
+                if let Some(connections) = connections
+                    && let (Some(snapshot), Ok(connections)) = (&mut s.snapshot, connections)
+                {
+                    snapshot.connections = connections;
                 }
                 s.saved = persisted;
                 s.names = names;

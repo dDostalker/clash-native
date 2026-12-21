@@ -200,6 +200,7 @@ impl InProcessCore {
             yaml: config.yaml,
             cwd: self.cwd.clone(),
             shutdown: shutdown.clone(),
+            #[cfg(windows)]
             pipe_sddl: self.pipe_sddl.clone(),
             handle: handed,
         };
@@ -490,6 +491,7 @@ struct CoreJob {
     yaml: String,
     cwd: String,
     shutdown: CancellationToken,
+    #[cfg(windows)]
     pipe_sddl: Option<String>,
     /// Carries clash-lib's hold back once the core runs its config.
     handle: oneshot::Sender<Hold>,

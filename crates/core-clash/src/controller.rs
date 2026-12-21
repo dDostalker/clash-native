@@ -2,6 +2,7 @@
 //! on Windows, a Unix socket elsewhere. The core serves plain HTTP/1.1 and
 //! WebSockets there; no TCP port is involved.
 
+#[cfg(windows)]
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -17,8 +18,10 @@ type Io = tokio::net::windows::named_pipe::NamedPipeClient;
 #[cfg(unix)]
 type Io = tokio::net::UnixStream;
 
+#[cfg(windows)]
 /// How long to keep asking a pipe that has no instance free right now.
 const PATIENCE: Duration = Duration::from_secs(3);
+#[cfg(windows)]
 const RETRY_EVERY: Duration = Duration::from_millis(10);
 
 async fn connect(endpoint: &str) -> std::io::Result<Io> {

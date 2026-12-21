@@ -143,14 +143,14 @@ impl Options {
                     serde_yaml::to_value(self.enhanced).map_err(CoreError::other)?,
                 );
             }
-            if let Some(port) = self.dns_port {
-                if dns.get("enable").and_then(Value::as_bool) == Some(true) {
-                    let addr = format!("127.0.0.1:{port}");
-                    let mut listen = Mapping::new();
-                    listen.insert("udp".into(), addr.clone().into());
-                    listen.insert("tcp".into(), addr.into());
-                    dns.insert("listen".into(), Value::Mapping(listen));
-                }
+            if let Some(port) = self.dns_port
+                && dns.get("enable").and_then(Value::as_bool) == Some(true)
+            {
+                let addr = format!("127.0.0.1:{port}");
+                let mut listen = Mapping::new();
+                listen.insert("udp".into(), addr.clone().into());
+                listen.insert("tcp".into(), addr.into());
+                dns.insert("listen".into(), Value::Mapping(listen));
             }
         }
         for (key, value) in [
