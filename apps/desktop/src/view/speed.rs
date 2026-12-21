@@ -27,8 +27,7 @@ pub(crate) struct SpeedControls {
     selected: HashSet<String>,
     filter: Filter,
     order: Order,
-    sites: bool,
-    options: bool,
+    editing_url: bool,
 }
 
 impl SpeedControls {
@@ -58,7 +57,7 @@ fn matching(s: &State) -> impl Iterator<Item = &ProxyEntry> {
 
 fn status(s: &State, p: &ProxyEntry) -> Filter {
     match s.latency.results.get(&p.name) {
-        Some(r) if r.median.is_some() => Filter::Success,
+        Some(Some(_)) => Filter::Success,
         Some(_) => Filter::Failed,
         None => Filter::Untried,
     }
@@ -70,7 +69,7 @@ fn visible(s: &State) -> Vec<&ProxyEntry> {
         .collect();
     if s.speed.order != Order::Name {
         nodes.sort_by_key(
-            |p| match s.latency.results.get(&p.name).and_then(|r| r.median) {
+            |p| match s.latency.results.get(&p.name).copied().flatten() {
                 Some(ms) => (
                     false,
                     if s.speed.order == Order::Fast {
@@ -123,181 +122,80 @@ fn apply_url(s: &mut State) {
         s.speed.reset_filter();
     }
     s.speed.custom = Some(url);
-    s.speed.sites = false;
+    s.speed.editing_url = false;
     s.error = None;
 }
 
-fn pill(name: impl Into<String>, active: bool, t: Theme, f: impl Fn(&mut State) + 'static) -> El {
-    let name = name.into();
-    row()
-        .key(name.clone())
-        .role("button")
-        .label(name.clone())
-        .center()
-        .h(30.)
-        .w(0.)
-        .grow(1.)
-        .radius(6.)
-        .fill(if active { blue() } else { t.bg })
-        .on_press(f)
-        .child(label(name, 14., if active { oklch(1., 0., 0.) } else { t.text }).elide_middle())
+fn cycle_site(s: &mut State, forward: bool) {
+    if s.pending.is_some() || !s.latency.pending.is_empty() {
+        return;
+    }
+    if s.speed.custom.take().is_some() {
+        s.latency.reset();
+        s.speed.reset_filter();
+        s.error = None;
+        return;
+    }
+    let sites = Probe::ALL;
+    let index = sites
+        .iter()
+        .position(|site| *site == s.prefs.probe)
+        .unwrap_or_default();
+    let step = if forward { 1 } else { sites.len() - 1 };
+    settings::change(s, |p| p.probe = sites[(index + step) % sites.len()]);
 }
 
-fn controls(s: &State, t: Theme, compact: bool) -> El {
-    let p = s.prefs;
+fn controls(s: &State, t: Theme) -> El {
+    let panel = group(t).py(10.);
+    let mut line = row().w_full().center_y().gap(6.).h(36.);
+    let busy = !s.latency.pending.is_empty();
+    if s.speed.editing_url && !busy {
+        let input = rune::text_input(&s.speed.address, ui_font(14., 400.))
+            .key("custom-probe")
+            .label("自定义测速地址")
+            .placeholder("HTTPS 地址", t.text_secondary)
+            .w(0.)
+            .grow(1.)
+            .min_w(0.)
+            .color(t.text)
+            .on_edit(|s: &mut State| &mut s.speed.address);
+        return panel.child(
+            line.child(input)
+                .child(action("使用", t, apply_url).px(6.))
+                .child(
+                    action("取消", t, |s| {
+                        s.speed.editing_url = false;
+                        s.error = None;
+                    })
+                    .px(6.),
+                ),
+        );
+    }
     let target = if let Some(url) = &s.speed.custom {
         url.parse::<hyper::Uri>()
             .ok()
             .and_then(|u| u.host().map(str::to_owned))
             .unwrap_or_else(|| "自定义".into())
     } else {
-        format!("{:?}", p.probe)
+        format!("{:?}", s.prefs.probe)
     };
-    let mut panel = group(t).py(12.).gap(10.);
-    let mut head = row()
-        .w_full()
-        .center_y()
-        .gap(8.)
+    line = line
         .child(icon(&GAUGE, 20.).color(blue()))
-        .child(heading(&target, t).w(0.).grow(1.).elide_middle());
-    if !compact {
-        head = head.child(label(
-            format!(
-                "{} 并发 · {} 秒 · {} 轮",
-                p.concurrency, p.timeout_secs, p.rounds
-            ),
-            14.,
-            t.text_secondary,
-        ));
-    }
-    if !s.latency.pending.is_empty() {
-        return panel.child(head);
-    }
-    panel = panel.child(
-        head.child(
-            action(
-                if s.speed.sites {
-                    "收起站点"
-                } else {
-                    "换站点"
-                },
-                t,
-                |s| {
-                    s.speed.sites = !s.speed.sites;
-                    s.speed.options = false;
-                },
-            )
-            .px(8.),
-        )
-        .child(
-            action(
-                if s.speed.options {
-                    "收起参数"
-                } else {
-                    "参数"
-                },
-                t,
-                |s| {
-                    s.speed.options = !s.speed.options;
-                    s.speed.sites = false;
-                },
-            )
-            .px(8.),
-        ),
-    );
-    if s.speed.sites {
-        for chunk in Probe::ALL.chunks(if compact { 2 } else { 4 }) {
-            let mut line = row().w_full().gap(6.);
-            for &site in chunk {
-                line = line.child(pill(
-                    format!("{site:?}"),
-                    p.probe == site && s.speed.custom.is_none(),
-                    t,
-                    move |s| {
-                        if s.pending.is_some() {
-                            return;
-                        }
-                        if s.prefs.probe == site {
-                            if s.speed.custom.take().is_some() {
-                                s.latency.reset();
-                                s.speed.reset_filter();
-                            }
-                            s.error = None;
-                        } else {
-                            settings::change(s, |p| p.probe = site);
-                        }
-                        s.speed.sites = false;
-                    },
-                ));
-            }
-            panel = panel.child(line);
-        }
-        let input = rune::text_input(&s.speed.address, ui_font(14., 400.))
-            .key("custom-probe")
-            .label("自定义测速地址")
-            .placeholder("自定义 HTTPS 地址", t.text_secondary)
-            .w(0.)
-            .grow(1.)
-            .min_w(0.)
-            .color(t.text)
-            .on_edit(|s: &mut State| &mut s.speed.address);
-        panel = panel.child(
-            row()
-                .w_full()
-                .h(38.)
-                .px(6.)
-                .radius(6.)
-                .fill(t.bg)
-                .center_y()
-                .gap(6.)
-                .child(input)
-                .child(action("使用", t, apply_url)),
-        );
-    }
-    if s.speed.options {
-        for (name, options) in [
-            (
-                "并发",
-                settings::choices(
-                    t,
-                    p.concurrency,
-                    &[("1", 1), ("2", 2), ("4", 4), ("8", 8)],
-                    |p, v| p.concurrency = v,
-                    true,
-                ),
-            ),
-            (
-                "超时",
-                settings::choices(
-                    t,
-                    p.timeout_secs,
-                    &[("2 秒", 2), ("5 秒", 5), ("8 秒", 8)],
-                    |p, v| p.timeout_secs = v,
-                    true,
-                ),
-            ),
-            (
-                "轮数",
-                settings::choices(
-                    t,
-                    p.rounds,
-                    &[("1 轮", 1), ("3 轮", 3), ("5 轮", 5)],
-                    |p, v| p.rounds = v,
-                    true,
-                ),
-            ),
-        ] {
-            panel = panel.child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(10.)
-                    .child(label(name, 14., t.text_secondary))
-                    .child(col().w(0.).grow(1.).child(options)),
+        .child(heading(&target, t).w(0.).min_w(0.).grow(1.).elide_middle());
+    if !busy {
+        for (symbol, name, forward) in [("‹", "上一站点", false), ("›", "下一站点", true)]
+        {
+            line = line.child(
+                action(symbol, t, move |s| cycle_site(s, forward))
+                    .label(name)
+                    .help(name)
+                    .w(32.)
+                    .px(0.),
             );
         }
+        line = line.child(action("自定义", t, |s| s.speed.editing_url = true).px(6.));
     }
-    panel
+    panel.child(line)
 }
 
 fn summary(s: &State, t: Theme, dark: bool, compact: bool) -> El {
@@ -436,7 +334,7 @@ fn toolbar(s: &State, t: Theme, nodes: &[&ProxyEntry], compact: bool) -> El {
 }
 
 pub(super) fn render(s: &State, t: Theme, dark: bool, compact: bool) -> El {
-    let mut page = section().gap(10.).child(controls(s, t, compact));
+    let mut page = section().child(controls(s, t));
     if !s.status.is_running() {
         return page.child(
             group(t)
@@ -511,7 +409,7 @@ pub(super) fn render(s: &State, t: Theme, dark: bool, compact: bool) -> El {
             ("…".into(), blue())
         } else {
             let light = if dark { 0.8 } else { 0.48 };
-            match reading.map(|r| r.median) {
+            match reading.copied() {
                 Some(Some(ms)) => (
                     format!("{ms} ms"),
                     oklch(
@@ -527,7 +425,7 @@ pub(super) fn render(s: &State, t: Theme, dark: bool, compact: bool) -> El {
                     ),
                 ),
                 Some(None) => ("失败".into(), oklch(light, 0.17, 25.)),
-                None => ("—".into(), t.text_secondary),
+                None => (String::new(), t.text_secondary),
             }
         };
         let name = p.name.clone();
@@ -568,21 +466,11 @@ pub(super) fn render(s: &State, t: Theme, dark: bool, compact: bool) -> El {
                     s.speed.selected.insert(name.clone());
                 }
             });
-        let mut result = col().center().child(label(value, 14., ink));
-        if !pending
-            && s.prefs.rounds > 1
-            && let Some(r) = reading
-        {
-            result = result.child(label(
-                format!("{}/{}", r.successes, s.prefs.rounds),
-                14.,
-                t.text_secondary,
-            ));
-        }
+        let result = col().center().child(label(value, 14., ink));
         let mut line = row().w_full().h(56.).center_y().gap(8.).child(node);
         if !compact
             && !pending
-            && let Some(ms) = reading.and_then(|r| r.median)
+            && let Some(ms) = reading.copied().flatten()
         {
             let width = (ms as f32 / 500.).clamp(0.03, 1.) * 92.;
             line = line.child(
@@ -594,7 +482,9 @@ pub(super) fn render(s: &State, t: Theme, dark: bool, compact: bool) -> El {
                     .child(row().w(width).h_full().radius(3.).fill(ink)),
             );
         }
-        line = line.child(result.w(72.));
+        if pending || reading.is_some() {
+            line = line.child(result.w(72.));
+        }
         if !busy {
             let name = p.name.clone();
             line = line.child(
@@ -613,7 +503,30 @@ pub(super) fn render(s: &State, t: Theme, dark: bool, compact: bool) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::latency::Reading;
+
+    #[test]
+    fn site_arrows_wrap_and_return_from_custom_url() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = State {
+            commands: Some(tx),
+            ..Default::default()
+        };
+        s.speed.custom = Some("https://example.org".into());
+        cycle_site(&mut s, true);
+        assert!(s.speed.custom.is_none());
+        cycle_site(&mut s, false);
+        let Command::Preferences(p) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.probe, Probe::Bilibili);
+        s.prefs = p;
+        s.pending = None;
+        cycle_site(&mut s, true);
+        let Command::Preferences(p) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.probe, Probe::Google);
+    }
 
     #[test]
     fn targets_and_custom_address() {
@@ -630,13 +543,7 @@ mod tests {
             assert!(custom_url(raw).is_none());
         }
         let mut s = State::default();
-        s.latency.results.insert(
-            "A".into(),
-            Reading {
-                median: Some(70),
-                successes: 1,
-            },
-        );
+        s.latency.results.insert("A".into(), Some(70));
         s.speed.address = rune::TextEdit::new(" https://example.org/a ");
         apply_url(&mut s);
         assert_eq!(s.speed.custom.as_deref(), Some("https://example.org/a"));
@@ -661,14 +568,8 @@ mod tests {
                 serde_json::from_value(serde_json::json!({"name":name,"type":kind})).unwrap(),
             );
         }
-        for (name, median) in [("A", Some(200)), ("B", Some(45)), ("C", None)] {
-            s.latency.results.insert(
-                name.into(),
-                Reading {
-                    median,
-                    successes: usize::from(median.is_some()),
-                },
-            );
+        for (name, delay) in [("A", Some(200)), ("B", Some(45)), ("C", None)] {
+            s.latency.results.insert(name.into(), delay);
         }
         s.speed.order = Order::Fast;
         assert_eq!(batch(&s), ["B", "A", "C"]);

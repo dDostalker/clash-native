@@ -64,7 +64,6 @@ pub struct Preferences {
     pub confirm_exit: bool,
     #[serde(skip)]
     pub allow_lan: bool,
-    pub period: u8,
     #[serde(skip)]
     pub port: u16,
     #[serde(skip)]
@@ -72,9 +71,6 @@ pub struct Preferences {
     #[serde(skip)]
     pub mode: Mode,
     pub probe: Probe,
-    pub concurrency: u8,
-    pub timeout_secs: u8,
-    pub rounds: u8,
     #[serde(skip)]
     pub level: LogLevel,
     pub capacity: usize,
@@ -90,14 +86,10 @@ impl Default for Preferences {
             start_hidden: false,
             confirm_exit: false,
             allow_lan: false,
-            period: 60,
             port: 7890,
             kernel: Default::default(),
             mode: Mode::Rule,
             probe: Probe::Google,
-            concurrency: 4,
-            timeout_secs: 5,
-            rounds: 1,
             level: profile_engine::CoreSettings::DEFAULT_LOG_LEVEL,
             capacity: 200,
         }
@@ -158,16 +150,9 @@ impl Preferences {
     }
 
     fn validate(self) -> Result<()> {
-        if !matches!(self.concurrency, 1 | 2 | 4 | 8)
-            || !matches!(self.timeout_secs, 2 | 5 | 8)
-            || !matches!(self.rounds, 1 | 3 | 5)
-        {
-            return Err(CoreError::other("测速参数无效"));
-        }
         self.kernel.validate(self.port)?;
-        if !matches!(self.period, 15 | 30 | 60) || !matches!(self.capacity, 100 | 200 | 500 | 1000)
-        {
-            return Err(CoreError::other("流量图或日志限制无效"));
+        if !matches!(self.capacity, 100 | 200 | 500 | 1000) {
+            return Err(CoreError::other("日志限制无效"));
         }
         Ok(())
     }
@@ -225,4 +210,19 @@ fn preferences_round_trip_and_validation() {
     assert_eq!(Preferences::load(&path).unwrap(), p);
     std::fs::write(&path, r#"{"capacity":0}"#).unwrap();
     assert!(Preferences::load(&path).is_err());
+}
+
+#[test]
+fn legacy_display_and_probe_options_are_ignored() {
+    let prefs: Preferences = serde_json::from_str(
+        r#"{"period":15,"concurrency":8,"timeout_secs":2,"rounds":5,"capacity":500}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        prefs,
+        Preferences {
+            capacity: 500,
+            ..Default::default()
+        }
+    );
 }

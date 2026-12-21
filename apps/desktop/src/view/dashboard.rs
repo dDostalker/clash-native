@@ -28,17 +28,11 @@ fn segment(name: &'static str, active: bool, t: Theme, f: impl Fn(&mut State) + 
 }
 
 fn plot(s: &State, t: Theme, dark: bool, compact: bool) -> El {
-    let period = s.prefs.period;
+    const PERIOD_SECS: f32 = 60.;
     let colors = [
         oklch(if dark { 0.76 } else { 0.59 }, 0.183, 254.),
         oklch(if dark { 0.78 } else { 0.62 }, 0.14, 163.),
     ];
-    let mut range = row().gap(2.).px(2.).py(2.).radius(7.).fill(t.bg);
-    for (name, seconds) in [("15s", 15), ("30s", 30), ("60s", 60)] {
-        range = range.child(segment(name, period == seconds, t, move |s| {
-            settings::change(s, |p| p.period = seconds)
-        }));
-    }
     let samples: Vec<_> = s
         .history
         .back()
@@ -47,7 +41,7 @@ fn plot(s: &State, t: Theme, dark: bool, compact: bool) -> El {
                 .iter()
                 .filter_map(|(at, v)| {
                     let age = end.duration_since(*at).as_secs_f32();
-                    (age <= period as f32).then_some((age / period as f32, v.down, v.up))
+                    (age <= PERIOD_SECS).then_some((age / PERIOD_SECS, v.down, v.up))
                 })
                 .collect()
         })
@@ -103,16 +97,11 @@ fn plot(s: &State, t: Theme, dark: bool, compact: bool) -> El {
             t.text_secondary,
         ));
     }
-    group(t)
-        .py(11.)
-        .gap(7.)
-        .child(title.child(range))
-        .child(rates)
-        .child(
-            rune::canvas_with(move |size, _| traffic::graph(size, &samples, colors, t.separator))
-                .w_full()
-                .h(if crate::proxy::SUPPORTED { 106. } else { 130. }),
-        )
+    group(t).py(11.).gap(7.).child(title).child(rates).child(
+        rune::canvas_with(move |size, _| traffic::graph(size, &samples, colors, t.separator))
+            .w_full()
+            .h(if crate::proxy::SUPPORTED { 106. } else { 130. }),
+    )
 }
 
 fn tile(t: Theme) -> El {

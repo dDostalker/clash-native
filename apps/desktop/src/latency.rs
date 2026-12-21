@@ -1,35 +1,16 @@
-use crate::{AppHandle, Command, InProcessCore, Preferences, State};
+use crate::{AppHandle, Command, InProcessCore, State};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
 use tokio::{sync::watch, task::JoinSet};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Reading {
-    pub median: Option<u64>,
-    pub successes: usize,
-}
-
-impl Reading {
-    fn from_samples(mut samples: Vec<u64>) -> Self {
-        samples.sort_unstable();
-        let n = samples.len();
-        let median = if n == 0 {
-            None
-        } else {
-            Some(samples[(n - 1) / 2].midpoint(samples[n / 2]))
-        };
-        Self {
-            median,
-            successes: n,
-        }
-    }
-}
+const CONCURRENCY: usize = 4;
+const TIMEOUT_MS: u16 = 5000;
 
 #[derive(Default)]
 pub struct Measurements {
-    pub results: HashMap<String, Reading>,
+    pub results: HashMap<String, Option<u64>>,
     pub pending: HashSet<String>,
     pub total: usize,
     // Dropping the only sender cancels outstanding requests and invalidates queued UI callbacks.
@@ -74,7 +55,7 @@ impl Measurements {
         }
     }
 
-    fn finish(&mut self, token: &watch::Receiver<()>, node: String, delay: Reading) {
+    fn finish(&mut self, token: &watch::Receiver<()>, node: String, delay: Option<u64>) {
         if token.has_changed().is_err() || !self.pending.remove(&node) {
             return;
         }
@@ -88,7 +69,6 @@ impl Measurements {
 pub async fn measure(
     core: Arc<InProcessCore>,
     ui: AppHandle<State>,
-    prefs: Preferences,
     url: String,
     nodes: Vec<String>,
     mut cancel: watch::Receiver<()>,
@@ -96,19 +76,13 @@ pub async fn measure(
     let mut tasks = JoinSet::new();
     let mut nodes = nodes.into_iter();
     while cancel.has_changed().is_ok() {
-        while tasks.len() < usize::from(prefs.concurrency) {
+        while tasks.len() < CONCURRENCY {
             let Some(node) = nodes.next() else { break };
             let core = core.clone();
             let url = url.clone();
             tasks.spawn(async move {
-                let mut samples = Vec::new();
-                for _ in 0..prefs.rounds {
-                    let timeout = u16::from(prefs.timeout_secs) * 1000;
-                    if let Ok(ms) = core.delay_with_timeout(&node, &url, timeout).await {
-                        samples.push(ms);
-                    }
-                }
-                (node, Reading::from_samples(samples))
+                let delay = core.delay_with_timeout(&node, &url, TIMEOUT_MS).await.ok();
+                (node, delay)
             });
         }
         tokio::select! {
@@ -152,27 +126,11 @@ fn canceled_measurements_cannot_replace_new_results() {
     let old = start(&mut s);
     s.latency.stop();
     let new = start(&mut s);
-    s.latency
-        .finish(&old, "A".into(), Reading::from_samples(vec![999]));
+    s.latency.finish(&old, "A".into(), Some(999));
     assert_eq!(s.latency.pending.len(), 2);
-    s.latency
-        .finish(&new, "A".into(), Reading::from_samples(vec![20]));
-    s.latency
-        .finish(&new, "B".into(), Reading::from_samples(vec![]));
+    s.latency.finish(&new, "A".into(), Some(20));
+    s.latency.finish(&new, "B".into(), None);
     assert!(s.latency.pending.is_empty());
-    assert_eq!(s.latency.results["A"], Reading::from_samples(vec![20]));
-    assert_eq!(s.latency.results["B"].median, None);
-}
-
-#[test]
-fn median_includes_sub_millisecond_successes() {
-    assert_eq!(Reading::from_samples(vec![0, 1200, 30]).median, Some(30));
-    assert_eq!(
-        Reading::from_samples(vec![30, 10]),
-        Reading {
-            median: Some(20),
-            successes: 2
-        }
-    );
-    assert_eq!(Reading::from_samples(vec![]).median, None);
+    assert_eq!(s.latency.results["A"], Some(20));
+    assert_eq!(s.latency.results["B"], None);
 }

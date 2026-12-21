@@ -441,11 +441,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     s.settings.update_ports(s.prefs, next);
                     if s.prefs.probe != next.probe {
                         s.speed.custom = None;
-                    }
-                    if s.prefs.probe != next.probe
-                        || s.prefs.rounds != next.rounds
-                        || s.prefs.timeout_secs != next.timeout_secs
-                    {
                         s.latency.reset();
                         s.speed.reset_filter();
                     }
@@ -459,7 +454,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 runtime.spawn(latency::measure(
                     core.clone(),
                     ui.clone(),
-                    prefs,
                     url,
                     nodes,
                     cancel,
