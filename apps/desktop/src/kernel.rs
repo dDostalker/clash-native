@@ -199,7 +199,7 @@ impl Options {
     }
 }
 
-/// In-memory overlay on the current profile only. Controller, listeners and
+/// Validate the current profile overlay. Controller, listeners and
 /// device settings are always owned by the desktop UI.
 pub fn patch(path: &std::path::Path) -> Result<Mapping> {
     let yaml = crate::import::local_yaml(path)?;

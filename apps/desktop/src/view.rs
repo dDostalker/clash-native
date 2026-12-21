@@ -110,7 +110,7 @@ fn action(name: &'static str, t: Theme, f: impl Fn(&mut State) + 'static) -> El 
 fn button(name: &'static str, cmd: Command, t: Theme) -> El {
     action(name, t, move |s| dispatch(s, name, &cmd))
 }
-fn dispatch(s: &mut State, name: &'static str, cmd: &Command) {
+pub(crate) fn dispatch(s: &mut State, name: &'static str, cmd: &Command) {
     if s.pending.is_some() {
         return;
     }
@@ -152,7 +152,7 @@ fn dispatch(s: &mut State, name: &'static str, cmd: &Command) {
         s.error = Some("内核管理线程不可用".into());
     }
 }
-fn bytes(n: u64) -> String {
+pub(crate) fn bytes(n: u64) -> String {
     let mut value = n as f64;
     for suffix in ["B", "KiB", "MiB", "GiB", "TiB"] {
         if value < 1024. || suffix == "TiB" {
@@ -282,12 +282,11 @@ fn profiles(s: &State, t: Theme, dark: bool, compact: bool) -> El {
             )),
     );
     if s.imported {
-        current = current.child(
-            row()
-                .gap(10.)
-                .child(button("更新", Command::Update, t))
-                .child(button("恢复直连", Command::Reset, t)),
-        );
+        let mut actions = row().gap(8.).child(button("更新", Command::Update, t));
+        if s.has_backup {
+            actions = actions.child(button("恢复上一版", Command::RestoreBackup, t));
+        }
+        current = current.child(actions.child(button("恢复直连", Command::Reset, t)));
         if !s.saved {
             current = current
                 .child(button("保存到本机", Command::Save, t))
@@ -691,6 +690,48 @@ pub fn render(s: &State, cx: &mut Cx<State>) -> El {
         .pt(4.)
         .pb(22.)
         .gap(14.);
+    if let Some(prompt) = s.prompt {
+        let (message, yes) = match prompt {
+            crate::tray::Prompt::Exit => ("退出应用并停止内核？", "确认退出"),
+            crate::tray::Prompt::Lan => (
+                "代理端口将监听所有 IPv4 接口。仅在可信网络中开启。",
+                "允许局域网",
+            ),
+        };
+        return col()
+            .w_full()
+            .h_full()
+            .fill(t.bg)
+            .center()
+            .gap(16.)
+            .child(label(message, 14., t.text).wrap())
+            .child(
+                row()
+                    .gap(10.)
+                    .child(action("取消", t, |s| s.prompt = None))
+                    .child(
+                        row()
+                            .role("button")
+                            .label(yes)
+                            .key("confirm-prompt")
+                            .px(14.)
+                            .h(34.)
+                            .center()
+                            .radius(6.)
+                            .fill(blue())
+                            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                                s.prompt = None;
+                                match prompt {
+                                    crate::tray::Prompt::Exit => tx.quit(),
+                                    crate::tray::Prompt::Lan => {
+                                        dispatch(s, "允许局域网", &Command::Lan(true))
+                                    }
+                                }
+                            })
+                            .child(label(yes, 14., oklch(1., 0., 0.))),
+                    ),
+            );
+    }
     if let Some(err) = &s.error {
         body = body.child(label(err, 13., oklch(0.64, 0.19, 25.)).w_full().wrap());
     }

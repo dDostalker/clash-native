@@ -53,5 +53,5 @@ tracing-log = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 memory-stats = { workspace = true }

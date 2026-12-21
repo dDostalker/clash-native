@@ -8,7 +8,7 @@ use profile_engine::{
 };
 use std::{io::Read, path::Path, time::Duration};
 
-const LIMIT: usize = 8 * 1024 * 1024;
+use config_store::MAX_YAML_BYTES as LIMIT;
 struct Downloader;
 
 impl SubscriptionFetcher for Downloader {

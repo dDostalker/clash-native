@@ -57,14 +57,25 @@ impl Probe {
 #[serde(default)]
 pub struct Preferences {
     pub dark: Option<bool>,
+    pub close_action: crate::tray::CloseAction,
+    pub tray_color: bool,
+    pub tray_speed: bool,
+    pub start_hidden: bool,
+    pub confirm_exit: bool,
+    #[serde(skip)]
+    pub allow_lan: bool,
     pub period: u8,
+    #[serde(skip)]
     pub port: u16,
+    #[serde(skip)]
     pub kernel: crate::kernel::Options,
+    #[serde(skip)]
     pub mode: Mode,
     pub probe: Probe,
     pub concurrency: u8,
     pub timeout_secs: u8,
     pub rounds: u8,
+    #[serde(skip)]
     pub level: LogLevel,
     pub capacity: usize,
 }
@@ -73,6 +84,12 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             dark: None,
+            close_action: Default::default(),
+            tray_color: true,
+            tray_speed: true,
+            start_hidden: false,
+            confirm_exit: false,
+            allow_lan: false,
             period: 60,
             port: 7890,
             kernel: Default::default(),
@@ -87,18 +104,56 @@ impl Default for Preferences {
     }
 }
 
-pub fn path() -> Result<std::path::PathBuf> {
-    Ok(super::saved::path()?.with_file_name("preferences.json"))
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+struct Global {
+    mixed_port: u16,
+    mode: Mode,
+    log_level: LogLevel,
+    options: crate::kernel::Options,
+}
+
+impl Default for Global {
+    fn default() -> Self {
+        Preferences::default().global()
+    }
 }
 
 impl Preferences {
-    pub fn load(path: &Path) -> Result<Self> {
-        if !path.try_exists()? {
-            return Ok(Self::default());
+    fn global(self) -> Global {
+        Global {
+            mixed_port: self.port,
+            mode: self.mode,
+            log_level: self.level,
+            options: self.kernel,
         }
-        let prefs: Self = serde_json::from_slice(&std::fs::read(path)?)
-            .map_err(|_| CoreError::other("偏好设置无法读取，已使用默认值"))?;
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let mut prefs: Self = if path.try_exists()? {
+            serde_json::from_slice(&std::fs::read(path)?)
+                .map_err(|_| CoreError::other("preferences.json 无法读取"))?
+        } else {
+            Self::default()
+        };
+        let config = path.with_file_name("config.yaml");
+        let global: Global = if config.try_exists()? {
+            serde_yaml::from_slice(&std::fs::read(&config)?)
+                .map_err(|_| CoreError::other("config.yaml 格式错误"))?
+        } else {
+            Global::default()
+        };
+        prefs.port = global.mixed_port;
+        prefs.mode = global.mode;
+        prefs.level = global.log_level;
+        prefs.kernel = global.options;
         prefs.validate()?;
+        if !config.try_exists()? {
+            prefs.save_kernel(&config)?;
+        }
+        if !path.try_exists()? {
+            prefs.save_ui(path)?;
+        }
         Ok(prefs)
     }
 
@@ -117,16 +172,31 @@ impl Preferences {
         Ok(())
     }
 
-    pub fn save(self, path: &Path) -> Result<()> {
+    fn save_ui(self, path: &Path) -> Result<()> {
+        config_store::write_atomic(
+            path,
+            &serde_json::to_vec_pretty(&self).map_err(CoreError::other)?,
+        )
+    }
+    fn save_kernel(self, path: &Path) -> Result<()> {
+        config_store::write_atomic(
+            path,
+            serde_yaml::to_string(&self.global())
+                .map_err(CoreError::other)?
+                .as_bytes(),
+        )
+    }
+    pub fn save(self, path: &Path, previous: Self) -> Result<()> {
         self.validate()?;
-        let dir = path
-            .parent()
-            .ok_or_else(|| CoreError::other("设置目录无效"))?;
-        std::fs::create_dir_all(dir)?;
-        let file = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer_pretty(file.as_file(), &self).map_err(CoreError::other)?;
-        file.as_file().sync_all()?;
-        file.persist(path).map_err(|e| e.error)?;
+        if self.global() != previous.global() || !path.with_file_name("config.yaml").try_exists()? {
+            self.save_kernel(&path.with_file_name("config.yaml"))?;
+        }
+        if !path.try_exists()?
+            || serde_json::to_vec(&self).map_err(CoreError::other)?
+                != serde_json::to_vec(&previous).map_err(CoreError::other)?
+        {
+            self.save_ui(path)?;
+        }
         Ok(())
     }
 }
@@ -136,15 +206,21 @@ fn preferences_round_trip_and_validation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("prefs.json");
     assert_eq!(Preferences::load(&path).unwrap(), Preferences::default());
-    std::fs::write(&path, r#"{"port":7891}"#).unwrap();
+    std::fs::write(dir.path().join("config.yaml"), "mixed-port: 7891").unwrap();
     let mut p = Preferences::load(&path).unwrap();
     assert_eq!(p.capacity, 200);
+    assert_eq!(p.port, 7891);
     p.mode = Mode::Global;
     p.dark = Some(true);
     p.level = LogLevel::Debug;
-    p.save(&path).unwrap();
+    p.save(&path, Preferences::default()).unwrap();
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("7891"));
     assert_eq!(Preferences::load(&path).unwrap(), p);
-    assert!(Preferences { port: 0, ..p }.save(&path).is_err());
+    assert!(
+        Preferences { port: 0, ..p }
+            .save(&path, Preferences::default())
+            .is_err()
+    );
     assert_eq!(Preferences::load(&path).unwrap(), p);
     std::fs::write(&path, r#"{"capacity":0}"#).unwrap();
     assert!(Preferences::load(&path).is_err());

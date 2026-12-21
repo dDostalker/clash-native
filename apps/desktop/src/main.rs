@@ -1,4 +1,4 @@
-//! The desktop executable owns the proxy core for the lifetime of the window.
+//! The desktop executable owns the proxy core for the lifetime of the application.
 #![forbid(unsafe_code)]
 
 mod import;
@@ -6,6 +6,8 @@ mod kernel;
 mod latency;
 mod network;
 mod preferences;
+mod proxy;
+mod tray;
 use preferences::Preferences;
 mod saved;
 use core_clash::InProcessCore;
@@ -29,9 +31,12 @@ enum Command {
     Mode(Mode),
     DesktopProxy(bool),
     Tun(bool),
+    Lan(bool),
+    Login(bool),
     Stopped,
     Save,
     Update,
+    RestoreBackup,
     Forget(usize),
     Choose(usize),
     Select(String, String),
@@ -47,6 +52,7 @@ struct State {
     page: view::Page,
     imported: bool,
     saved: bool,
+    has_backup: bool,
     names: Vec<String>,
     active: Option<usize>,
     confirm: Option<usize>,
@@ -55,6 +61,10 @@ struct State {
     speed: view::SpeedControls,
     mode: Option<Mode>,
     system_proxy: bool,
+    tray_shown: bool,
+    tray: tray::Controller,
+    login: Option<rune::LoginItemStatus>,
+    prompt: Option<tray::Prompt>,
     tun: bool,
     prefs: Preferences,
     port_input: rune::TextEdit,
@@ -125,43 +135,78 @@ fn build_config(
     })
 }
 
+#[cfg(unix)]
+fn listen_for_shutdown(
+    runtime: &tokio::runtime::Runtime,
+    quit: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let _entered = runtime.enter();
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    runtime.spawn(async move {
+        tokio::select! {
+            _ = term.recv() => {},
+            _ = interrupt.recv() => {},
+            _ = hangup.recv() => {},
+        }
+        quit();
+    });
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut desktop = proxy::DesktopProxy::default();
+    let recovery_error = desktop.recover().err();
+    let root = config_store::config_dir()?;
+    let data = config_store::data_dir()?;
+    config_store::initialize(&root, &data)?;
+    // The kernel cache persists. Only the private controller socket is ephemeral.
     let dir = tempfile::tempdir()?;
     let builtin = config(dir.path(), 7890)?;
     let mut source = None;
     let mut patch = None;
     let mut config = builtin.clone();
     let mut initial_error = None;
-    let mut prefs = preferences::path()
-        .and_then(|p| Preferences::load(&p))
-        .unwrap_or_else(|e| {
-            initial_error = Some(e.to_string());
-            Preferences::default()
-        });
-    let mut library = saved::path().and_then(|p| saved::Library::load(&p));
+    let preferences = root.join("preferences.json");
+    let mut prefs = Preferences::load(&preferences).unwrap_or_else(|e| {
+        initial_error = Some(e.to_string());
+        Preferences::default()
+    });
+    let mut library = config_store::Library::load(&root);
     match &library {
         Ok(lib) => {
             if let Some(index) = lib.active() {
-                match lib.get(index, dir.path()) {
-                    Ok((src, cfg)) => {
+                let restored =
+                    saved::load(lib, index, dir.path()).and_then(|(src, cfg, changes)| {
+                        network::overlay(&cfg, false, prefs.mode, prefs, changes.as_ref())?;
+                        Ok((src, cfg, changes))
+                    });
+                match restored {
+                    Ok((src, cfg, changes)) => {
                         source = Some(src);
                         config = cfg;
+                        patch = changes;
                     }
-                    Err(e) => initial_error = Some(e.to_string()),
+                    Err(e) => initial_error = Some(format!("恢复配置失败 · {e}")),
                 }
             }
         }
         Err(e) => initial_error = Some(e.to_string()),
     }
-    let names = library.as_ref().map(|lib| lib.names()).unwrap_or_default();
+    let names = library.as_ref().map(saved::names).unwrap_or_default();
     let active = library.as_ref().ok().and_then(|lib| lib.active());
     let mut persisted = source.is_some();
+    let has_backup = persisted && library.as_ref().is_ok_and(|lib| lib.backup().is_some());
+    let mut patch_name = patch.as_ref().map(|_| "已保存的覆盖".to_owned());
+    let initial_patch = patch_name.clone();
     let mut selections = library
         .as_ref()
         .ok()
         .and_then(|lib| active.filter(|_| persisted).map(|i| lib.selections(i)))
         .unwrap_or_default();
-    let core = std::sync::Arc::new(InProcessCore::new(dir.path()));
+    let core = std::sync::Arc::new(InProcessCore::new(data));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -170,18 +215,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (736.0, 548.0),
         State::default,
         view::render,
-    ));
+    ))
+    .on_close_request(tray::close)
+    .release_gpu_when_closed();
     let (tx, rx) = mpsc::channel();
     let ui: AppHandle<State> = app.handle();
+    #[cfg(unix)]
+    {
+        let handle = ui.clone();
+        listen_for_shutdown(&runtime, move || handle.quit())?;
+    }
+    let tray = tray::install(
+        ui.clone(),
+        prefs.start_hidden && initial_error.is_none() && recovery_error.is_none(),
+    );
+    let app = if tray.is_some() {
+        app.keep_running()
+    } else {
+        app
+    };
+    let proxy_active = desktop.active();
     let sender = tx.clone();
     let initial_name = active
         .filter(|_| persisted)
         .and_then(|i| names.get(i))
         .cloned()
         .unwrap_or_else(|| config.source.name.clone());
-    let mut profile_dns = kernel::profile_dns(&config, None);
+    let mut profile_dns = kernel::profile_dns(&config, patch.as_ref());
     ui.update(move |s, _| {
         s.settings.profile_dns = profile_dns;
+        s.settings.patch = initial_patch;
+        s.has_backup = has_backup;
         s.prefs = prefs;
         s.settings.sync(prefs);
         s.port_input = rune::TextEdit::new(prefs.port.to_string());
@@ -192,7 +256,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         s.names = names;
         s.active = active;
         s.confirm = None;
-        s.error = initial_error;
+        s.system_proxy = proxy_active;
+        s.error = recovery_error
+            .map(|e| format!("系统代理恢复失败 · {e}"))
+            .or(initial_error);
+        tray::refresh(s);
     });
     let events = ui.clone();
     let lifecycle = tx.clone();
@@ -212,6 +280,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     s.speed.reset_nodes();
                     s.latency.reset();
                 }
+                tray::refresh(s);
             });
         }
         CoreEvent::Telemetry(data) => {
@@ -228,7 +297,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         s.history.pop_front();
                     }
                     s.history.push_back((now, data.traffic));
-                    s.snapshot = Some(data)
+                    s.snapshot = Some(data);
+                    tray::traffic(s);
                 }
             });
         }
@@ -244,17 +314,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         CoreEvent::Running(_) => {}
     }));
     let worker = std::thread::spawn(move || -> core_model::Result<()> {
-        let mut desktop = network::DesktopProxy::default();
         let mut tun = false;
+        let login = rune::login_item_status();
+        ui.update(move |s, _| s.login = Some(login));
         while let Ok(command) = rx.recv() {
+            if let Command::Login(enable) = command {
+                let result = rune::set_login_item(enable);
+                ui.update(move |s, _| {
+                    s.pending = None;
+                    match result {
+                        Ok(status) => s.login = Some(status),
+                        Err(e) => s.error = Some(format!("登录自启设置失败 · {e}")),
+                    }
+                });
+                continue;
+            }
             if matches!(command, Command::Stopped) {
                 if core.state() == CoreState::Stopped {
                     tun = false;
+                    prefs.allow_lan = false;
                     let restored = desktop.restore();
                     let active = desktop.active();
                     ui.update(move |s, _| {
                         s.system_proxy = active;
                         s.tun = false;
+                        s.prefs.allow_lan = false;
+                        tray::refresh(s);
                         if let Err(error) = restored {
                             s.error = Some(error.to_string());
                         }
@@ -272,9 +357,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     let next = path.as_deref().map(kernel::patch).transpose()?;
                     network::overlay(&config, false, prefs.mode, prefs, next.as_ref())?;
+                    if persisted {
+                        library
+                            .as_mut()
+                            .map_err(|e| core_model::CoreError::other(e))?
+                            .set_patch(saved::patch_yaml(next.as_ref())?.as_deref())?;
+                    }
                     patch = next;
                     profile_dns = kernel::profile_dns(&config, patch.as_ref());
-                    Ok(path.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())))
+                    patch_name =
+                        path.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+                    Ok(patch_name.clone())
                 })();
                 ui.update(move |s, _| {
                     s.pending = None;
@@ -313,7 +406,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
                 continue;
             }
-            if let Command::Preferences(next) = command {
+            if let Command::Preferences(mut next) = command {
+                next.allow_lan = prefs.allow_lan;
                 let locked = core.state() != CoreState::Stopped || desktop.active();
                 let changed = prefs.port != next.port
                     || prefs.level != next.level
@@ -327,9 +421,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         Ok(())
                     };
-                    check
-                        .and_then(|_| preferences::path())
-                        .and_then(|path| next.save(&path))
+                    check.and_then(|_| next.save(&preferences, prefs))
                 };
                 if result.is_ok() {
                     prefs = next;
@@ -356,6 +448,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     s.logs.truncate(next.capacity);
                     s.prefs = next;
+                    tray::refresh(s);
                 });
                 continue;
             }
@@ -386,10 +479,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match &command {
                     Command::Save => {
                         if let Some(src) = &source {
-                            library
+                            let lib = library
                                 .as_mut()
-                                .map_err(|e| core_model::CoreError::other(e))?
-                                .save_with(&saved::path()?, src, &config, &selections)?;
+                                .map_err(|e| core_model::CoreError::other(e))?;
+                            saved::save(lib, src, &config, &selections, patch.as_ref())?;
                             persisted = true;
                         }
                         return Ok(());
@@ -399,7 +492,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .as_mut()
                             .map_err(|e| core_model::CoreError::other(e))?;
                         let current = lib.active() == Some(*i);
-                        lib.remove(&saved::path()?, *i)?;
+                        lib.remove(*i)?;
                         if current {
                             persisted = false;
                         }
@@ -423,6 +516,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     return Ok(());
                 }
+                if let Command::Lan(enable) = command {
+                    let next = Preferences {
+                        allow_lan: enable,
+                        ..prefs
+                    };
+                    let overlay =
+                        network::overlay(&config, tun, core.mode().await?, next, patch.as_ref())?;
+                    core.reload(overlay).await?;
+                    prefs = next;
+                    return Ok(());
+                }
                 if let Command::Tun(enable) = command {
                     if enable {
                         network::check_tun()?;
@@ -442,12 +546,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     core.set_mode(mode).await?;
                 }
                 let mut chosen_source = None;
+                let mut chosen_patch = None;
                 let next = match &command {
                     Command::Choose(i) => {
-                        let (src, cfg) = library
+                        let lib = library
                             .as_ref()
-                            .map_err(|e| core_model::CoreError::other(e))?
-                            .get(*i, dir.path())?;
+                            .map_err(|e| core_model::CoreError::other(e))?;
+                        let (src, cfg, changes) = saved::load(lib, *i, dir.path())?;
+                        chosen_patch = changes;
                         chosen_source = Some(src);
                         Some(cfg)
                     }
@@ -456,6 +562,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         None => import::load(input, dir.path(), 7890).await?,
                     }),
                     Command::Reset => Some(builtin.clone()),
+                    Command::RestoreBackup if persisted => {
+                        let file = library
+                            .as_ref()
+                            .ok()
+                            .and_then(|lib| lib.backup())
+                            .ok_or_else(|| core_model::CoreError::other("没有可还原的备份"))?;
+                        let src = source
+                            .as_deref()
+                            .ok_or_else(|| core_model::CoreError::other("当前配置不存在"))?;
+                        Some(saved::read(src, &file, dir.path())?)
+                    }
                     Command::Update => Some(
                         import::load(
                             source
@@ -469,7 +586,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => None,
                 };
                 if let Some(next) = next {
-                    let keep_patch = matches!(command, Command::Update);
+                    let keep_patch = matches!(command, Command::Update | Command::RestoreBackup);
                     let running = core.state().is_running();
                     let mode = if running {
                         core.mode().await?
@@ -481,7 +598,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         tun,
                         mode,
                         prefs,
-                        if keep_patch { patch.as_ref() } else { None },
+                        if keep_patch {
+                            patch.as_ref()
+                        } else {
+                            chosen_patch.as_ref()
+                        },
                     )?;
                     if running {
                         core.reload(runtime_config).await.map_err(|_| {
@@ -489,7 +610,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         })?;
                     }
                     if !keep_patch {
-                        patch = None;
+                        patch = chosen_patch;
+                        patch_name = patch.as_ref().map(|_| "已保存的覆盖".to_owned());
                     }
                     config = next;
                     profile_dns = kernel::profile_dns(&config, patch.as_ref());
@@ -501,7 +623,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             library
                                 .as_mut()
                                 .map_err(|e| core_model::CoreError::other(e))?
-                                .choose(&saved::path()?, Some(*i))?;
+                                .choose(Some(*i))?;
                             persisted = true;
                         }
                         Command::Import(input, _) => {
@@ -517,15 +639,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             selections.clear();
                             persisted = false;
                             if let Ok(lib) = &mut library {
-                                lib.choose(&saved::path()?, None)?;
+                                lib.choose(None)?;
                             }
                         }
-                        Command::Update if persisted => {
+                        Command::Update | Command::RestoreBackup if persisted => {
                             persisted = false;
-                            library
+                            let lib = library
                                 .as_mut()
-                                .map_err(|e| core_model::CoreError::other(e))?
-                                .save(&saved::path()?, source.as_deref().unwrap(), &config)?;
+                                .map_err(|e| core_model::CoreError::other(e))?;
+                            let src = source
+                                .as_deref()
+                                .ok_or_else(|| core_model::CoreError::other("当前配置不存在"))?;
+                            saved::save(lib, src, &config, &selections, patch.as_ref())?;
                             persisted = true;
                         }
                         _ => {}
@@ -535,6 +660,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Command::Stop => {
                         desktop.restore()?;
                         core.stop().await?;
+                        prefs.allow_lan = false;
                         tun = false;
                     }
                     Command::Restart => {
@@ -577,8 +703,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut selection_error = None;
             if persisted && result.is_ok() && matches!(command, Command::Select(..)) {
                 if let Ok(lib) = &mut library {
-                    if let Err(e) = saved::path().and_then(|path| lib.remember(&path, &selections))
-                    {
+                    if let Err(e) = lib.remember(&selections) {
                         selection_error = Some(format!("节点已切换，保存失败 · {e}"));
                     }
                 }
@@ -595,6 +720,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         | Command::Choose(_)
                         | Command::Import(..)
                         | Command::Update
+                        | Command::RestoreBackup
+                        | Command::Lan(_)
                         | Command::Tun(_)
                 ) {
                 Some(runtime.block_on(async {
@@ -633,7 +760,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
-            let names = library.as_ref().map(|lib| lib.names()).unwrap_or_default();
+            let names = library.as_ref().map(saved::names).unwrap_or_default();
             let active = library.as_ref().ok().and_then(|lib| lib.active());
             let name = if persisted {
                 active
@@ -647,11 +774,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_else(|| config.source.name.clone())
             };
             let imported = source.is_some();
-            let has_patch = patch.is_some();
+            let current_patch = patch_name.clone();
+            let has_backup = persisted && library.as_ref().is_ok_and(|lib| lib.backup().is_some());
             let clear = result.is_ok()
                 && matches!(
                     command,
-                    Command::Choose(_) | Command::Import(..) | Command::Reset | Command::Update
+                    Command::Choose(_)
+                        | Command::Import(..)
+                        | Command::Reset
+                        | Command::Update
+                        | Command::RestoreBackup
                 );
             ui.update(move |s, _| {
                 if let Some(proxies) = proxies {
@@ -668,9 +800,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 s.confirm = None;
                 s.imported = imported;
                 s.settings.profile_dns = profile_dns;
-                if !has_patch {
-                    s.settings.patch = None;
-                }
+                s.settings.patch = current_patch;
+                s.has_backup = has_backup;
                 if clear {
                     s.latency.reset();
                     s.speed.reset_nodes();
@@ -688,7 +819,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 s.status = status;
                 s.pending = None;
+                s.prefs.allow_lan = prefs.allow_lan;
                 s.error = result.err().map(|e| e.to_string()).or(selection_error);
+                tray::refresh(s);
             });
         }
         drop(subscription);
@@ -698,9 +831,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         restored
     });
-    app.run();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.run()));
+    drop(tray);
     let _ = tx.send(Command::Quit);
-    worker.join().expect("core worker panicked")?;
+    let cleanup = worker.join();
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
+    cleanup.expect("core worker panicked")?;
     Ok(())
 }
 

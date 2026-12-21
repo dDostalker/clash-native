@@ -284,28 +284,33 @@ pub(super) fn render(s: &State, t: Theme, themes: El, compact: bool) -> El {
             );
         }
         Tab::Tun => {
-            let mut tun = card("TUN · Linux")
-                .child(heading("MTU", t))
-                .child(choices(
-                    t,
-                    k.mtu,
-                    &[
-                        ("默认", None),
-                        ("1280", Some(1280)),
-                        ("1400", Some(1400)),
-                        ("1500", Some(1500)),
-                    ],
-                    |p, v| p.kernel.mtu = v,
-                    unlocked,
-                ))
-                .child(heading("路由", t))
-                .child(choices(
-                    t,
-                    k.manual_routes,
-                    &[("自动", false), ("手动", true)],
-                    |p, v| p.kernel.manual_routes = v,
-                    unlocked,
-                ));
+            let mut tun = card(match std::env::consts::OS {
+                "windows" => "TUN · Windows",
+                "macos" => "TUN · macOS",
+                "linux" => "TUN · Linux",
+                _ => "TUN",
+            })
+            .child(heading("MTU", t))
+            .child(choices(
+                t,
+                k.mtu,
+                &[
+                    ("默认", None),
+                    ("1280", Some(1280)),
+                    ("1400", Some(1400)),
+                    ("1500", Some(1500)),
+                ],
+                |p, v| p.kernel.mtu = v,
+                unlocked,
+            ))
+            .child(heading("路由", t))
+            .child(choices(
+                t,
+                k.manual_routes,
+                &[("自动", false), ("手动", true)],
+                |p, v| p.kernel.manual_routes = v,
+                unlocked,
+            ));
             if !k.manual_routes {
                 tun = tun.child(heading("私有 IPv4 网段", t)).child(choices(
                     t,
@@ -399,7 +404,98 @@ pub(super) fn render(s: &State, t: Theme, themes: El, compact: bool) -> El {
             |p, v| p.capacity = v,
             true,
         ));
-    let mut patch = card("当前配置覆盖 · 本次会话");
+    use crate::tray::CloseAction;
+    let mut window = card("关闭窗口时").child(choices(
+        t,
+        p.close_action,
+        &[
+            ("系统托盘", CloseAction::Tray),
+            ("任务栏", CloseAction::Minimize),
+            ("退出", CloseAction::Quit),
+        ],
+        |p, v| p.close_action = v,
+        true,
+    ));
+    if !s.tray_shown && p.close_action == CloseAction::Tray {
+        window = window.child(
+            label("托盘不可用时最小化到任务栏", 14., t.text_secondary)
+                .w_full()
+                .wrap(),
+        );
+    }
+    let mut startup = card("启动与托盘");
+    let setting_row = |name, on, enabled, cmd| {
+        row()
+            .w_full()
+            .center_y()
+            .gap(10.)
+            .child(label(name, 14., t.text))
+            .child(spacer())
+            .child(switch(name, on, enabled, cmd, t))
+    };
+    if let Some(status) = s.login {
+        use rune::LoginItemStatus::*;
+        let on = status.is_enabled();
+        startup = startup.child(setting_row(
+            "登录时自动启动",
+            on,
+            matches!(status, Enabled | Disabled),
+            Command::Login(!on),
+        ));
+        if !matches!(status, Enabled | Disabled) {
+            startup = startup.child(label(
+                if status == RequiresApproval {
+                    "请在系统设置中允许登录启动"
+                } else {
+                    "当前环境不支持登录启动"
+                },
+                13.,
+                t.text_secondary,
+            ));
+        }
+    }
+    for (name, on, next) in [
+        (
+            "启动时隐藏窗口",
+            p.start_hidden,
+            Preferences {
+                start_hidden: !p.start_hidden,
+                ..p
+            },
+        ),
+        (
+            "托盘图标动态变色",
+            p.tray_color,
+            Preferences {
+                tray_color: !p.tray_color,
+                ..p
+            },
+        ),
+        (
+            "托盘显示网速",
+            p.tray_speed,
+            Preferences {
+                tray_speed: !p.tray_speed,
+                ..p
+            },
+        ),
+        (
+            "退出前确认",
+            p.confirm_exit,
+            Preferences {
+                confirm_exit: !p.confirm_exit,
+                ..p
+            },
+        ),
+    ] {
+        startup = startup.child(setting_row(name, on, true, Command::Preferences(next)));
+    }
+    page = page.child(window).child(startup);
+    let mut patch = card(if s.saved {
+        "当前配置覆盖"
+    } else {
+        "当前配置覆盖 · 本次会话"
+    });
     if let Some(name) = &s.settings.patch {
         patch = patch.child(label(name, 14., t.text_secondary).w_full().elide_middle());
     }
@@ -438,9 +534,52 @@ pub(super) fn render(s: &State, t: Theme, themes: El, compact: bool) -> El {
     if unlocked || s.settings.patch.is_some() {
         page = page.child(patch);
     }
-    page.child(appearance)
-        .child(logs)
-        .child(group(t).child(setting("应用版本", env!("CARGO_PKG_VERSION"), t)))
+    let mut dirs = row().w_full().gap(8.);
+    for (name, path) in [
+        ("打开配置目录", config_store::config_dir as fn() -> _),
+        ("打开数据目录", config_store::data_dir),
+    ] {
+        dirs = dirs.child(
+            row()
+                .w(0.)
+                .grow(1.)
+                .center()
+                .h(34.)
+                .radius(6.)
+                .fill(t.bg)
+                .key(name)
+                .role("button")
+                .label(name)
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    if let Err(e) = path().and_then(|p| {
+                        tx.open_path(p)
+                            .map_err(|_| core_model::CoreError::other("无法打开目录"))
+                    }) {
+                        s.error = Some(e.to_string());
+                    }
+                })
+                .child(label(name, 14., t.text)),
+        );
+    }
+    page.child(appearance).child(logs).child(
+        group(t)
+            .py(10.)
+            .gap(8.)
+            .child(dirs)
+            .child(setting("应用版本", env!("CARGO_PKG_VERSION"), t))
+            .child(
+                row()
+                    .key("quit-app")
+                    .role("button")
+                    .label("退出应用")
+                    .center()
+                    .h(34.)
+                    .radius(6.)
+                    .fill(t.bg)
+                    .on_press(crate::tray::quit)
+                    .child(label("退出应用", 14., t.text)),
+            ),
+    )
 }
 
 fn tri(

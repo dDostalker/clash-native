@@ -8,18 +8,17 @@ edition = "2024"
 rust-version = "1.99"
 
 [workspace.dependencies]
+config-store = { path = "crates/config-store" }
 core-model = { path = "crates/core-model" }
 core-clash = { path = "crates/core-clash" }
 profile-engine = { path = "crates/profile-engine" }
 
 # Not published on crates.io (the `clash-rs` name there is a 0.0.0 placeholder),
 # so the core is a git dependency: this project's fork of clash-rs, pinned to
-# the commit this workspace is validated against. The fork carries two commits
-# on top of oxi-proxy/clash-rs, on its `clash-native` branch: a host can
-# reload a running core without the controller, and can protect the sockets
-# the core sends with (Android's `VpnService.protect`). Protocol features are
-# forwarded from `core-clash`.
-clash-lib = { git = "https://github.com/dDostalker/clash-rs.git", rev = "129fa463b2d2fec31fab2cdd0b7e56412667f5f9", default-features = false, features = [
+# the validated commit on its `clash-native` branch. The fork supports
+# controller-free reloads and Android socket protection (VpnService.protect).
+# Protocol features are forwarded from `core-clash`.
+clash-lib = { git = "https://github.com/dDostalker/clash-rs.git", rev = "09b602b8dedcd0e473b82095238a8a11c61d3893", default-features = false, features = [
     "zero_copy",
 ] }
 
@@ -27,38 +26,38 @@ clash-lib = { git = "https://github.com/dDostalker/clash-rs.git", rev = "129fa46
 # dev; dev is never rewritten"): this is the rev the workspace is validated
 # against. It pins the same toolchain as the core (1.99.1), needs no `[patch]`
 # of its own, and shares no TLS stack with clash-lib.
-rune = { git = "https://github.com/anomalyco/rune", rev = "df92b734a0a47fff56cd2fe6ce92e1f815ef415f" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "d1815c8850dca80edc37e1c0d2d3c05a43718786" }
 
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
-tokio-util = { version = "0.7", features = ["rt"] }
-hyper = { version = "1", features = ["http1", "client"] }
-hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio"] }
-http-body-util = "0.1"
-bytes = "1"
-futures = "0.3"
-tokio-tungstenite = "0.30"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+hyper = { version = "1.13.1", features = ["http1", "client"] }
+hyper-util = { version = "0.1.22", features = ["client", "client-legacy", "http1", "tokio"] }
+http-body-util = "0.1.5"
+bytes = "1.12.2"
+futures = "0.3.34"
+tokio-tungstenite = "0.30.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 # The YAML library clash-lib parses configs with, under its own package name.
-serde_yaml = { package = "yaml_serde", version = "0.10" }
-regex = "1"
-chrono = { version = "0.4" }
-thiserror = "2"
-tracing = "0.1"
-tracing-log = "0.2"
-tracing-subscriber = { version = "0.3", features = [
+serde_yaml = { package = "yaml_serde", version = "0.10.7" }
+regex = "1.13.2"
+chrono = { version = "0.4.46" }
+thiserror = "2.0.21"
+tracing = "0.1.45"
+tracing-log = "0.2.0"
+tracing-subscriber = { version = "0.3.24", features = [
     "env-filter",
     "registry",
     "std",
     "tracing-log",
 ] }
 # The memory the process holds, for leak checks.
-memory-stats = "1"
+memory-stats = "1.2.0"
 # Desktop application dependencies, kept in the workspace catalog.
-tempfile = "3"
-dirs = "7"
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "webpki-tokio", "tls12"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+tempfile = "3.27.0"
+dirs = "7.0.0"
+hyper-rustls = { version = "0.27.11", default-features = false, features = ["http1", "webpki-tokio", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs"] }
 
 # clash-lib only builds against these forks. A `[patch]` in a dependency's
 # workspace does not reach its dependents, so it is repeated here at the same

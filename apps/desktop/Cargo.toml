@@ -1,17 +1,18 @@
 [package]
 name = "clash-native-desktop"
-description = "Desktop app (macOS / Windows / Linux): GUI, --daemon and --install-service roles"
+description = "Desktop app (macOS / Windows / Linux): single-process GUI and embedded core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false
 
 [dependencies]
+config-store.workspace = true
 rune = { workspace = true, features = ["native-file-dialog"] }
 core-clash.workspace = true
 core-model.workspace = true
 profile-engine.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 tempfile.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
@@ -22,3 +23,9 @@ serde_yaml.workspace = true
 dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gio = "0.22.11"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+desktop-platform = { path = "../../crates/desktop-platform" }

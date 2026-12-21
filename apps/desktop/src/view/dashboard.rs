@@ -111,11 +111,7 @@ fn plot(s: &State, t: Theme, dark: bool, compact: bool) -> El {
         .child(
             rune::canvas_with(move |size, _| traffic::graph(size, &samples, colors, t.separator))
                 .w_full()
-                .h(if cfg!(target_os = "linux") {
-                    106.
-                } else {
-                    130.
-                }),
+                .h(if crate::proxy::SUPPORTED { 106. } else { 130. }),
         )
 }
 
@@ -229,7 +225,7 @@ pub(super) fn overview(s: &State, t: Theme, dark: bool, compact: bool) -> El {
             .child(info.w(0.).grow(1.))
     };
     let mut dashboard = col().w_full().gap(12.);
-    if cfg!(target_os = "linux") {
+    if crate::proxy::SUPPORTED {
         let running = s.status.is_running();
         let mut controls = row().w_full().center_y().gap(12.);
         for (name, on, cmd) in [

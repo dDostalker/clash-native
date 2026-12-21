@@ -1,0 +1,13 @@
+[package]
+name = "config-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+core-model.workspace = true
+dirs.workspace = true
+tempfile.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true

@@ -1,126 +1,24 @@
 //! Session-scoped desktop proxy settings and the app-owned TUN overlay.
 use core_model::{CoreError, EffectiveConfig, Mode, Result};
 use profile_engine::ConfigValidator;
-use std::process::Command;
 
-const ROOT: &str = "org.gnome.system.proxy";
-type Key = (&'static str, &'static str);
-const MODE: Key = (ROOT, "mode");
-const HTTP: &str = "org.gnome.system.proxy.http";
-fn targets(port: &str) -> [(Key, &str); 8] {
-    [
-        ((HTTP, "use-authentication"), "false"),
-        ((HTTP, "host"), "'127.0.0.1'"),
-        ((HTTP, "port"), port),
-        (("org.gnome.system.proxy.https", "host"), "'127.0.0.1'"),
-        (("org.gnome.system.proxy.https", "port"), port),
-        (("org.gnome.system.proxy.socks", "host"), "'127.0.0.1'"),
-        (("org.gnome.system.proxy.socks", "port"), port),
-        (MODE, "'manual'"),
-    ]
-}
+#[cfg(any(windows, target_os = "macos"))]
+pub use desktop_platform::check_tun;
 
-#[derive(Default)]
-pub struct DesktopProxy {
-    changes: Vec<(Key, String, String)>,
-    #[cfg(test)]
-    test_dir: Option<tempfile::TempDir>,
-}
-
-impl DesktopProxy {
-    pub fn active(&self) -> bool {
-        !self.changes.is_empty()
-    }
-    fn settings(&self, (schema, key): Key, value: Option<&str>) -> Result<String> {
-        if !cfg!(target_os = "linux") {
-            return Err(CoreError::other("当前系统尚未支持桌面代理"));
-        }
-        let mut cmd = Command::new("gsettings");
-        #[cfg(test)]
-        {
-            let dir = self
-                .test_dir
-                .as_ref()
-                .expect("tests must isolate GSettings");
-            cmd.env("GSETTINGS_BACKEND", "keyfile")
-                .env("XDG_CONFIG_HOME", dir.path());
-        }
-        cmd.args([if value.is_some() { "set" } else { "get" }, schema, key]);
-        if let Some(value) = value {
-            cmd.arg(value);
-        }
-        let out = cmd
-            .output()
-            .map_err(|_| CoreError::other("无法运行 gsettings"))?;
-        if !out.status.success() {
-            return Err(CoreError::other(format!(
-                "无法访问桌面代理设置 {schema}.{key}"
-            )));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    }
-    fn write(&self, key: Key, value: &str) -> Result<()> {
-        self.settings(key, Some(value))?;
-        if self.settings(key, None)? != value {
-            return Err(CoreError::other(
-                "桌面代理设置未生效，请检查 GSettings 会话",
-            ));
-        }
-        Ok(())
-    }
-    pub fn enable(&mut self, port: u16) -> Result<()> {
-        if self.active() {
-            return Ok(());
-        }
-        let port = port.to_string();
-        let mut plan = Vec::new();
-        for (key, value) in targets(&port) {
-            let old = self.settings(key, None)?;
-            if old != value {
-                plan.push((key, old, value));
-            }
-        }
-        if plan.is_empty() {
-            return Err(CoreError::other("桌面已由其他设置指向本地代理"));
-        }
-        for (key, old, value) in plan {
-            self.changes.push((key, old, value.to_owned()));
-            if let Err(error) = self.write(key, value) {
-                self.restore()?;
-                return Err(error);
-            }
-        }
-        Ok(())
-    }
-    pub fn restore(&mut self) -> Result<()> {
-        // Undo in reverse order, leaving subsequent user changes untouched.
-        while let Some((key, old, applied)) = self.changes.last() {
-            if self.settings(*key, None)? == *applied {
-                self.write(*key, old)?;
-            }
-            self.changes.pop();
-        }
-        Ok(())
-    }
-}
-impl Drop for DesktopProxy {
-    fn drop(&mut self) {
-        if let Err(error) = self.restore() {
-            eprintln!("{error}");
-        }
-    }
-}
-
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 pub fn check_tun() -> Result<()> {
-    if !cfg!(target_os = "linux") {
-        return Err(CoreError::other("当前仅支持 Linux TUN"));
-    }
+    Err(CoreError::other("当前平台不支持 TUN"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn check_tun() -> Result<()> {
     check_linux_tun(
         std::path::Path::new("/dev/net/tun"),
         std::path::Path::new("/proc/self/status"),
     )
 }
 
+#[cfg(target_os = "linux")]
 fn check_linux_tun(device: &std::path::Path, status_path: &std::path::Path) -> Result<()> {
     std::fs::OpenOptions::new()
         .read(true)
@@ -151,6 +49,16 @@ pub fn overlay(
         profile_engine::pipeline::merge(&mut map, patch)
             .map_err(|_| CoreError::other("无法合并覆盖项，请检查列表和字段类型"))?;
     }
+    map.insert("allow-lan".into(), prefs.allow_lan.into());
+    map.insert(
+        "bind-address".into(),
+        if prefs.allow_lan {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        }
+        .into(),
+    );
     map.insert("mixed-port".into(), prefs.port.into());
     map.insert(
         "log-level".into(),
@@ -175,22 +83,6 @@ pub fn overlay(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    #[test]
-    fn isolated_proxy_round_trip() {
-        let mut p = DesktopProxy::default();
-        p.test_dir = Some(tempfile::tempdir().unwrap());
-        let host = (HTTP, "host");
-        p.write(host, "'before'").unwrap();
-        p.enable(17891).unwrap();
-        for (key, value) in targets("17891") {
-            assert_eq!(p.settings(key, None).unwrap(), value);
-        }
-        p.write((HTTP, "port"), "8100").unwrap();
-        p.restore().unwrap();
-        assert_eq!(p.settings(host, None).unwrap(), "'before'");
-        assert_eq!(p.settings((HTTP, "port"), None).unwrap(), "8100");
-        assert_eq!(p.settings(MODE, None).unwrap(), "'none'");
-    }
     #[test]
     fn tun_preflight_rejects_missing_device_and_missing_capability() {
         let dir = tempfile::tempdir().unwrap();
