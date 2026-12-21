@@ -149,6 +149,22 @@ impl InProcessCore {
         self
     }
 
+    /// Request cooperative shutdown without waiting for IPC or a worker queue.
+    /// Never cancel an instance during startup, reload or an intentional restart.
+    pub fn request_shutdown(&self) -> bool {
+        let Ok(_idle) = self.changing.try_lock() else {
+            return false;
+        };
+        let shared = lock(&self.shared);
+        if shared.state == CoreState::Running
+            && let Some(running) = &shared.running
+        {
+            running.shutdown.cancel();
+            return true;
+        }
+        false
+    }
+
     fn state_of(&self) -> CoreState {
         lock(&self.shared).state
     }

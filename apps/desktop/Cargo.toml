@@ -26,6 +26,8 @@ serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gio = "0.22.11"
+rtnetlink = "0.21"
+futures-util = "0.3"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 desktop-platform = { path = "../../crates/desktop-platform" }

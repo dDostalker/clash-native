@@ -13,6 +13,8 @@ mod saved;
 use core_clash::InProcessCore;
 use core_model::{CoreController, CoreEvent, CoreState, Mode, ProfileRef};
 use profile_engine::{CoreSettings, Input, OverrideSet};
+#[cfg(target_os = "linux")]
+mod tun_recovery;
 mod view;
 mod watchdog;
 use rune::{App, AppHandle, AppSpec};
@@ -224,6 +226,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    #[cfg(target_os = "linux")]
+    if let Err(error) = runtime.block_on(tun_recovery::recover(&root)) {
+        initial_error = Some(format!("TUN 恢复失败 · {error}"));
+    }
     let app = App::new(AppSpec::new(
         "clash-native",
         (736.0, 548.0),
@@ -336,6 +342,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let worker = std::thread::spawn(move || -> core_model::Result<()> {
         let _watchdog = watchdog;
         let mut tun = false;
+        #[cfg(target_os = "linux")]
+        let mut policy: Option<tun_recovery::Session> = None;
         let login = rune::login_item_status();
         ui.update(move |s, _| s.login = Some(login));
         while let Ok(command) = rx.recv() {
@@ -354,7 +362,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if core.state() == CoreState::Stopped {
                     tun = false;
                     prefs.allow_lan = false;
+                    desktop.set_tun(false);
                     let restored = desktop.restore();
+                    #[cfg(target_os = "linux")]
+                    let restored = restored.and(match policy.take() {
+                        Some(session) => runtime.block_on(session.cleanup()),
+                        None => Ok(()),
+                    });
                     let active = desktop.active();
                     ui.update(move |s, _| {
                         s.system_proxy = active;
@@ -511,6 +525,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return Ok(());
                 }
                 if let Command::Tun(enable) = command {
+                    if enable == tun {
+                        return Ok(());
+                    }
                     if enable {
                         network::check_tun()?;
                     }
@@ -521,8 +538,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         prefs,
                         patch.as_ref(),
                     )?;
+                    #[cfg(target_os = "linux")]
+                    let session =
+                        if enable && !prefs.kernel.manual_routes && !prefs.kernel.bypass_private {
+                            Some(tun_recovery::Session::begin(&root).await?)
+                        } else {
+                            None
+                        };
                     core.reload(next).await?;
                     tun = enable;
+                    desktop.set_tun(tun);
+                    #[cfg(target_os = "linux")]
+                    {
+                        if let Some(session) = session {
+                            if let Err(error) = session.record().await {
+                                // Never keep an untracked automatic policy running.
+                                core.request_shutdown();
+                                return Err(error);
+                            }
+                            policy = Some(session);
+                        } else if let Some(previous) = policy.take() {
+                            previous.cleanup().await?;
+                        }
+                    }
                     return Ok(());
                 }
                 if let Command::Mode(mode) = command {
@@ -813,9 +851,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         drop(subscription);
         let restored = desktop.restore();
-        if core.state().is_running() {
-            runtime.block_on(core.stop())?;
+        let stopped = if core.state().is_running() {
+            runtime.block_on(core.stop())
+        } else {
+            Ok(())
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(session) = policy {
+            runtime.block_on(session.cleanup())?;
         }
+        stopped?;
         restored
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.run()));
@@ -852,7 +897,7 @@ fn builtin_profile_runs_twice() {
     core_clash::CoreValidator.validate(&config.yaml).unwrap();
     let core = InProcessCore::new(dir.path());
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        for _ in 0..2 {
+        for round in 0..2 {
             core.start(config.clone()).await.unwrap();
             assert_eq!(core.state(), CoreState::Running);
             assert!(core.version().await.is_ok());
@@ -893,8 +938,20 @@ fn builtin_profile_runs_twice() {
             assert_eq!(core.running().unwrap().source.name, "本地配置");
             core.reload(config.clone()).await.unwrap();
             assert_eq!(core.running().unwrap().source, config.source);
-            core.stop().await.unwrap();
+            if round == 0 {
+                assert!(core.request_shutdown());
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while core.state() != CoreState::Stopped {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            } else {
+                core.stop().await.unwrap();
+            }
             assert_eq!(core.state(), CoreState::Stopped);
+            assert!(!core.request_shutdown());
         }
     });
 }
