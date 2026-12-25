@@ -21,10 +21,7 @@ pub fn display_name(source: &str) -> String {
 }
 
 pub fn names(lib: &Library) -> Vec<String> {
-    lib.sources()
-        .enumerate()
-        .map(|(i, source)| format!("{} · {}", i + 1, display_name(source)))
-        .collect()
+    lib.sources().map(display_name).collect()
 }
 
 pub fn read(source: &str, file: &Path, ipc: &Path) -> Result<EffectiveConfig> {
@@ -97,7 +94,7 @@ fn profiles_and_overrides_restore_offline_with_new_ipc() -> Result<()> {
     let yaml = std::fs::read_to_string(file)?;
     assert!(!yaml.contains("controller-ipc") && !yaml.contains("mixed-port"));
     save(&mut lib, "local.yaml", &cfg, &Selections::new(), None)?;
-    assert_eq!(names(&lib), ["1 · example.invalid", "2 · local"]);
+    assert_eq!(names(&lib), ["example.invalid", "local"]);
     assert!(load(&lib, 1, next.path())?.2.is_none());
     lib.choose(Some(0))?;
     let lib = Library::load(root.path())?;

@@ -108,7 +108,6 @@ pub(super) fn render(s: &State, t: Theme) -> El {
     let input = rune::text_input(&s.input, ui_font(14., 400.))
         .key(if s.online { "url" } else { "path" })
         .label(hint)
-        .placeholder(hint, t.text_secondary)
         .w(0.)
         .grow(1.)
         .min_w(0.)

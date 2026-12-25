@@ -36,13 +36,11 @@ pub(super) fn render(s: &State, t: Theme) -> El {
                     s.group = Some(if open { String::new() } else { name.clone() })
                 })
                 .child(label(if open { "−" } else { "+" }, 18., t.text_secondary))
-                .child(heading(&group.name, t).w(0.).grow(1.).elide_middle())
-                .child(
-                    label(group.now.as_deref().unwrap_or(""), 14., t.text_secondary)
-                        .w(0.)
-                        .grow(1.)
-                        .elide_middle(),
-                ),
+                .child(bounded_name(&group.name, heading(&group.name, t)))
+                .child(bounded_name(
+                    group.now.as_deref().unwrap_or_default(),
+                    label(group.now.as_deref().unwrap_or_default(), 14., t.text_secondary),
+                )),
         );
         if open {
             for member in &group.all {
@@ -54,12 +52,10 @@ pub(super) fn render(s: &State, t: Theme) -> El {
                     .center_y()
                     .gap(6.)
                     .child(label(if selected { "✓" } else { "" }, 16., blue()).w(18.))
-                    .child(
-                        label(member, 14., if selected { blue() } else { t.text })
-                            .w(0.)
-                            .grow(1.)
-                            .elide_middle(),
-                    );
+                    .child(bounded_name(
+                        member,
+                        label(member, 14., if selected { blue() } else { t.text }),
+                    ));
                 if group.kind.eq_ignore_ascii_case("selector") && !selected {
                     let command = Command::Select(group.name.clone(), member.clone());
                     entry = entry

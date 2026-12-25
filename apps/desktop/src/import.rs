@@ -7,15 +7,23 @@ use profile_engine::{
     subscription::{Fetched, Subscription, SubscriptionFetcher},
 };
 use std::{io::Read, path::Path, time::Duration};
+use url::Url;
 
 use config_store::MAX_YAML_BYTES as LIMIT;
+
+/// Airports decide what to serve from the `User-Agent`: an unknown client
+/// gets a web page or a plain node list instead of the Clash YAML, so lead
+/// with a known one.
+const USER_AGENT: &str = "clash.meta/1.19.10 clash-native/0.1";
+
+/// Subscription links are short URLs; chase redirects up to this many hops.
+const MAX_REDIRECTS: usize = 5;
+
 struct Downloader;
 
 impl SubscriptionFetcher for Downloader {
     fn fetch(&self, url: &str) -> BoxFuture<'_, std::result::Result<Fetched, String>> {
-        let request = Request::get(url)
-            .header("User-Agent", "clash-native/0.1")
-            .body(Empty::<Bytes>::new());
+        let mut url = url.to_owned();
         Box::pin(async move {
             let connector = hyper_rustls::HttpsConnectorBuilder::new()
                 .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
@@ -23,11 +31,34 @@ impl SubscriptionFetcher for Downloader {
                 .https_only()
                 .enable_http1()
                 .build();
-            let response = Client::builder(TokioExecutor::new())
-                .build(connector)
-                .request(request.map_err(|_| "链接格式错误")?)
-                .await
-                .map_err(|_| "订阅连接失败")?;
+            let client = Client::builder(TokioExecutor::new()).build(connector);
+            let mut response = None;
+            for _ in 0..=MAX_REDIRECTS {
+                let request = Request::get(url.as_str())
+                    .header("User-Agent", USER_AGENT)
+                    .body(Empty::<Bytes>::new());
+                let current = client
+                    .request(request.map_err(|_| "链接格式错误")?)
+                    .await
+                    .map_err(|_| "订阅连接失败")?;
+                let target = redirect_target(
+                    &url,
+                    current.status().as_u16(),
+                    current
+                        .headers()
+                        .get(hyper::header::LOCATION)
+                        .and_then(|value| value.to_str().ok()),
+                );
+                let Some(target) = target else {
+                    response = Some(current);
+                    break;
+                };
+                url = target;
+            }
+            let response = match response {
+                Some(response) => response,
+                None => return Err("订阅重定向次数过多，请检查链接".into()),
+            };
             if !response.status().is_success() {
                 return Err(match response.status().as_u16() {
                     401 | 403 => "订阅访问被拒绝，请检查链接凭据或有效期".into(),
@@ -52,6 +83,20 @@ impl SubscriptionFetcher for Downloader {
             Ok(Fetched { headers, body })
         })
     }
+}
+
+/// The HTTPS URL a redirect response points to, if usable. Plain-HTTP targets
+/// are refused: the subscription must stay encrypted end to end.
+fn redirect_target(current: &str, status: u16, location: Option<&str>) -> Option<String> {
+    if !(300..400).contains(&status) {
+        return None;
+    }
+    let base = Url::parse(current).ok()?;
+    let target = base.join(location?).ok()?;
+    if target.scheme() != "https" || target.host_str().is_none_or(str::is_empty) {
+        return None;
+    }
+    Some(target.into())
 }
 
 pub fn normalize(input: &str) -> String {
@@ -117,15 +162,20 @@ pub async fn load(source: &str, dir: &Path, port: u16) -> Result<EffectiveConfig
             url: source.to_owned(),
         };
         let download =
-            tokio::time::timeout(Duration::from_secs(20), subscription.fetch(&Downloader))
+            // Airports throttle repeat downloads to ~1 KB/s; a 62 KiB
+            // profile then takes a minute, so the budget must cover that.
+            tokio::time::timeout(Duration::from_secs(90), subscription.fetch(&Downloader))
                 .await
-                .map_err(|_| CoreError::other("订阅下载超时（20 秒），请检查网络后重试"))?
+                .map_err(|_| CoreError::other("订阅下载超时（90 秒），请检查网络或稍后再试"))?
                 .map_err(|err| match err {
                     profile_engine::subscription::FetchError::Download { reason, .. } => {
                         CoreError::Other(reason)
                     }
-                    profile_engine::subscription::FetchError::NotAConfig { .. } => {
-                        CoreError::other("订阅返回网页，请检查链接及订阅有效期")
+                    profile_engine::subscription::FetchError::NotAConfig { content_type, .. } => {
+                        CoreError::other(match content_type {
+                            Some(kind) => format!("订阅返回网页（{kind}），请检查链接及订阅有效期"),
+                            None => "订阅返回网页，请检查链接及订阅有效期".to_owned(),
+                        })
                     }
                     _ => CoreError::other("订阅格式错误，请选择 Clash YAML 格式"),
                 })?;
@@ -258,6 +308,34 @@ mod tests {
             assert!(error.contains(hint), "{error}");
             assert!(!error.contains("secret"));
         }
+    }
+
+    #[test]
+    fn redirects_are_chased_but_never_downgraded() {
+        assert_eq!(
+            redirect_target(
+                "https://sub.example/short?t=1",
+                302,
+                Some("https://sub.example/long?t=1"),
+            ),
+            Some("https://sub.example/long?t=1".into())
+        );
+        // A relative location resolves against the current URL.
+        assert_eq!(
+            redirect_target("https://sub.example/short", 301, Some("/final/sub")),
+            Some("https://sub.example/final/sub".into())
+        );
+        // A plain-HTTP target is refused, as is a missing location, and only
+        // redirects produce a target at all.
+        assert_eq!(
+            redirect_target("https://sub.example/s", 302, Some("http://sub.example/s")),
+            None
+        );
+        assert_eq!(redirect_target("https://sub.example/s", 302, None), None);
+        assert_eq!(
+            redirect_target("https://sub.example/s", 200, Some("https://sub.example/s")),
+            None
+        );
     }
 
     #[tokio::test]

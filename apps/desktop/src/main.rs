@@ -91,6 +91,7 @@ struct State {
     history: std::collections::VecDeque<(std::time::Instant, core_model::Traffic)>,
     snapshot: Option<core_model::TelemetrySnapshot>,
     log_filter: Option<core_model::LogLevel>,
+    log_copied: Option<std::time::Instant>,
     logs: std::collections::VecDeque<core_model::LogEntry>,
     proxy_error: bool,
     proxies: Vec<core_model::ProxyEntry>,

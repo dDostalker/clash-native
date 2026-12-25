@@ -28,6 +28,7 @@ pub(crate) struct SpeedControls {
     filter: Filter,
     order: Order,
     editing_url: bool,
+    choosing: Option<String>,
 }
 
 impl SpeedControls {
@@ -38,6 +39,7 @@ impl SpeedControls {
         self.reset_filter();
         self.search = Default::default();
         self.selected.clear();
+        self.choosing = None;
     }
 }
 
@@ -432,6 +434,7 @@ pub(super) fn render(s: &State, t: Theme, dark: bool, compact: bool) -> El {
         let checked = s.speed.selected.contains(&name);
         let mut node = row()
             .w(0.)
+            .min_w(0.)
             .grow(1.)
             .h_full()
             .center_y()
@@ -449,12 +452,15 @@ pub(super) fn render(s: &State, t: Theme, dark: bool, compact: bool) -> El {
                 col()
                     .w(0.)
                     .grow(1.)
+                    .min_w(0.)
+                    .clip_rounded(0.)
+                    .help(name.clone())
                     .gap(2.)
-                    .child(label(&name, 14., t.text).w_full().elide_middle())
+                    .child(label(&name, 14., t.text).w_full().truncate_fade())
                     .child(
                         label(&p.kind, 14., t.text_secondary)
                             .w_full()
-                            .elide_middle(),
+                            .truncate_fade(),
                     ),
             );
         node = node
@@ -472,10 +478,11 @@ pub(super) fn render(s: &State, t: Theme, dark: bool, compact: bool) -> El {
             && !pending
             && let Some(ms) = reading.copied().flatten()
         {
-            let width = (ms as f32 / 500.).clamp(0.03, 1.) * 92.;
+            let width = (ms as f32 / 500.).clamp(0.03, 1.) * 60.;
+            line = line.child(row().w(6.));
             line = line.child(
                 row()
-                    .w(92.)
+                    .w(60.)
                     .h(6.)
                     .radius(3.)
                     .fill(t.bg)
@@ -495,7 +502,46 @@ pub(super) fn render(s: &State, t: Theme, dark: bool, compact: bool) -> El {
                 .key(format!("delay-{}", p.name)),
             );
         }
+        let mut choices = None;
+        if !busy && matches!(reading, Some(Some(_))) {
+            let groups: Vec<_> = s.proxies.iter().filter(|g| {
+                g.kind.eq_ignore_ascii_case("selector") && g.all.contains(&p.name)
+            }).collect();
+            let select = |g: &ProxyEntry| {
+                if g.now.as_ref() == Some(&p.name) {
+                    return label("使用中", 14., blue());
+                }
+                let command = Command::Select(g.name.clone(), p.name.clone());
+                action("使用", t, move |s| {
+                    s.speed.choosing = None;
+                    dispatch(s, "切换节点", &command);
+                }).key(format!("use-{}-{}", g.name, p.name)).help(g.name.clone()).px(7.)
+            };
+            match groups.as_slice() {
+                [] => {}
+                [g] => line = line.child(select(g)),
+                _ => {
+                    let open = s.speed.choosing.as_ref() == Some(&p.name);
+                    let name = p.name.clone();
+                    line = line.child(action(if open { "收起" } else { "使用" }, t, move |s| {
+                        s.speed.choosing = (!open).then(|| name.clone());
+                    }).key(format!("pick-{}", p.name)).px(7.));
+                    if open {
+                        let mut list = col().w_full().gap(6.);
+                        for g in groups {
+                            list = list.child(row().w_full().center_y().gap(8.)
+                                .child(bounded_name(&g.name, label(&g.name, 14., t.text)))
+                                .child(select(g)));
+                        }
+                        choices = Some(list);
+                    }
+                }
+            }
+        }
         rows = rows.child(divider(t)).child(line);
+        if let Some(list) = choices {
+            rows = rows.child(list);
+        }
     }
     page.child(panel.child(rows))
 }

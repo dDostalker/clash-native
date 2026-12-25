@@ -37,6 +37,26 @@ fn check_linux_tun(device: &std::path::Path, status_path: &std::path::Path) -> R
     Ok(())
 }
 
+fn manual_health_checks(map: &mut serde_yaml::Mapping) {
+    if let Some(groups) = map.get_mut("proxy-groups").and_then(|v| v.as_sequence_mut()) {
+        for group in groups.iter_mut().filter_map(|v| v.as_mapping_mut()) {
+            if matches!(group.get("type").and_then(|v| v.as_str()),
+                Some("url-test" | "fallback" | "load-balance" | "smart")) {
+                group.insert("interval".into(), 0.into());
+            }
+        }
+    }
+    // Missing health-check defaults to 300s. The provider's own interval refreshes its data.
+    if let Some(providers) = map.get_mut("proxy-providers").and_then(|v| v.as_mapping_mut()) {
+        for provider in providers.values_mut().filter_map(|v| v.as_mapping_mut()) {
+            let mut check = provider.get("health-check").and_then(|v| v.as_mapping()).cloned().unwrap_or_default();
+            check.insert("enable".into(), false.into());
+            check.insert("interval".into(), 0.into());
+            provider.insert("health-check".into(), serde_yaml::Value::Mapping(check));
+        }
+    }
+}
+
 pub fn overlay(
     base: &EffectiveConfig,
     tun: bool,
@@ -66,6 +86,7 @@ pub fn overlay(
     );
     prefs.kernel.validate(prefs.port)?;
     prefs.kernel.apply(&mut map, tun)?;
+    manual_health_checks(&mut map);
     map.insert(
         "mode".into(),
         serde_yaml::to_value(mode).map_err(CoreError::other)?,
@@ -78,6 +99,28 @@ pub fn overlay(
         yaml,
         source: base.source.clone(),
     })
+}
+
+#[test]
+fn manual_checks_preserve_provider_refresh_and_test_urls() {
+    let mut map = profile_engine::parse_config("proxy-groups:
+  - {type: url-test, interval: 60, url: 'https://example.org'}
+  - {type: fallback}
+  - {type: load-balance}
+  - {type: smart}
+proxy-providers:
+  a: {interval: 3600}
+  b: {health-check: {enable: true, interval: 30, url: 'https://example.org'}}").unwrap();
+    manual_health_checks(&mut map);
+    for group in map["proxy-groups"].as_sequence().unwrap() {
+        assert_eq!(group["interval"].as_u64(), Some(0));
+    }
+    let providers = &map["proxy-providers"];
+    for key in ["a", "b"] {
+        assert_eq!(providers[key]["health-check"]["enable"].as_bool(), Some(false));
+    }
+    assert_eq!(providers["a"]["interval"].as_u64(), Some(3600));
+    assert_eq!(providers["b"]["health-check"]["url"], "https://example.org");
 }
 
 #[cfg(all(test, target_os = "linux"))]

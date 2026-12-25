@@ -184,6 +184,10 @@ fn group(t: Theme) -> El {
         .fill(t.card)
         .border(1., t.card_border)
 }
+fn bounded_name(name: &str, child: El) -> El {
+    row().w(0.).min_w(0.).grow(1.).center_y().clip_rounded(0.).help(name)
+        .child(child.w_full().min_w(0.).truncate_fade())
+}
 fn setting(name: &str, value: &str, t: Theme) -> El {
     let mut item = row()
         .w_full()
@@ -193,10 +197,8 @@ fn setting(name: &str, value: &str, t: Theme) -> El {
         .child(spacer());
     if !value.is_empty() {
         item = item.child(
-            label(value, 13., t.text_secondary)
-                .min_w(0.)
-                .max_w(124.)
-                .elide_middle(),
+            row().min_w(0.).max_w(124.).clip_rounded(0.).help(value)
+                .child(label(value, 13., t.text_secondary).max_w(124.).truncate_fade()),
         );
     }
     item
@@ -298,7 +300,7 @@ fn profiles(s: &State, t: Theme, compact: bool) -> El {
     if s.saved {
         title = title.child(status_icon(&SAVED, "已保存", blue()));
     }
-    let mut current = group(t).py(14.).gap(12.).child(title);
+    let mut actions_for_current = None;
     if s.imported {
         let item = |name, cmd| {
             let btn = button(name, cmd, t).h(34.);
@@ -315,9 +317,16 @@ fn profiles(s: &State, t: Theme, compact: bool) -> El {
         if s.has_backup {
             actions = actions.child(item("恢复上一版", Command::RestoreBackup));
         }
-        current = current.child(actions.child(item("恢复直连", Command::Reset)));
+        actions_for_current = Some(actions.child(item("恢复直连", Command::Reset)));
     }
-    let mut pane = section().child(group(t).py(14.).child(c)).child(current);
+    let mut pane = section().child(group(t).py(14.).child(c));
+    if !s.saved || s.active.is_none_or(|i| i >= s.names.len()) {
+        let mut current = group(t).py(14.).gap(12.).child(title);
+        if let Some(actions) = actions_for_current.take() {
+            current = current.child(actions);
+        }
+        pane = pane.child(current);
+    }
     if !s.names.is_empty() {
         let mut library = group(t).py(14.).gap(10.).child(heading("已保存的配置", t));
         for (i, name) in s.names.iter().enumerate() {
@@ -325,7 +334,7 @@ fn profiles(s: &State, t: Theme, compact: bool) -> El {
                 .w_full()
                 .center_y()
                 .gap(8.)
-                .child(label(name, 14., t.text).w(0.).grow(1.).elide_middle());
+                .child(bounded_name(name, label(name, 14., t.text)));
             if s.confirm == Some(i) {
                 item = item
                     .child(action("取消", t, |s| s.confirm = None))
@@ -342,6 +351,9 @@ fn profiles(s: &State, t: Theme, compact: bool) -> El {
                 );
             }
             library = library.child(divider(t)).child(item);
+            if s.saved && s.active == Some(i) && let Some(actions) = actions_for_current.take() {
+                library = library.child(actions);
+            }
         }
         pane = pane.child(library);
     }
@@ -672,7 +684,7 @@ fn workspace(s: &State, t: Theme, dark: bool, width: f32, height: f32) -> El {
                         s.page = Profiles;
                     })
                     .child(row().w(8.).h(8.).radius(4.).fill(indicator))
-                    .child(heading(profile, t).w(0.).grow(1.).elide_middle())
+                    .child(bounded_name(profile, heading(profile, t)))
                     .child(icon(&NEXT, 13.).color(t.text_secondary)),
             );
     }

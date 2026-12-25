@@ -128,7 +128,12 @@ pub enum FetchError {
     #[error("cannot download {url}: {reason}")]
     Download { url: String, reason: String },
     #[error("{url} returned a web page, not a config")]
-    NotAConfig { url: String },
+    NotAConfig {
+        url: String,
+        /// What the server claimed to send, to tell a portal page from a
+        /// Cloudflare challenge.
+        content_type: Option<String>,
+    },
     #[error("the config is not valid YAML: {0}")]
     Parse(String),
 }
@@ -154,7 +159,8 @@ pub struct Subscription {
 impl Subscription {
     /// Download the config and read the headers that describe it. A web page
     /// in place of the config, as servers send to an expired account or a
-    /// browser, is refused.
+    /// browser, is refused by the content itself, not by the headers: the
+    /// same airports that serve the YAML also mislabel it `text/html`.
     pub async fn fetch(&self, fetcher: &dyn SubscriptionFetcher) -> Result<Downloaded, FetchError> {
         let fetched = fetcher
             .fetch(&self.url)
@@ -164,13 +170,13 @@ impl Subscription {
                 reason,
             })?;
         let text = String::from_utf8_lossy(&fetched.body);
-        let is_html = fetched
-            .header("content-type")
-            .is_some_and(|kind| kind.to_ascii_lowercase().contains("text/html"))
-            || text.trim_start().starts_with('<');
+        // Airports commonly label the Clash YAML `text/html`; the body is
+        // what counts, and real markup always starts with `<`.
+        let is_html = text.trim_start().starts_with('<');
         if is_html {
             return Err(FetchError::NotAConfig {
                 url: self.url.clone(),
+                content_type: fetched.header("content-type").map(str::to_owned),
             });
         }
         parse_config(&text).map_err(|error| FetchError::Parse(error.to_string()))?;
@@ -374,7 +380,10 @@ mod tests {
             )))
             .await
             .expect_err("not a config");
-        assert!(matches!(error, FetchError::NotAConfig { .. }));
+        let FetchError::NotAConfig { content_type, .. } = error else {
+            panic!("not a config");
+        };
+        assert_eq!(content_type.as_deref(), Some("text/html"));
 
         // Also when the server labels it plainly.
         let error = subscription()
@@ -382,6 +391,18 @@ mod tests {
             .await
             .expect_err("not a config");
         assert!(matches!(error, FetchError::NotAConfig { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_config_mislabeled_as_html_is_still_a_config() {
+        let downloaded = subscription()
+            .fetch(&Serving(served(
+                &[("content-type", "text/html; charset=UTF-8")],
+                CONFIG,
+            )))
+            .await
+            .expect("fetched");
+        assert_eq!(downloaded.yaml, CONFIG);
     }
 
     #[tokio::test]

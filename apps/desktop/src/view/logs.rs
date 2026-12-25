@@ -52,8 +52,23 @@ pub(super) fn render(s: &State, t: Theme, dark: bool) -> El {
         }
         count += 1;
         let (name, color) = badge(entry.level, dark);
+        let line = format!("[{name}] {}", entry.payload);
         entries = entries.child(
             row()
+                .key(format!("log-{count}"))
+                .role("button")
+                .label("复制此条日志")
+                .help("点击复制此条日志")
+                .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                    tx.copy_then(line.clone(), |s: &mut State, result, _| {
+                        if result.is_ok() {
+                            s.log_copied = Some(std::time::Instant::now());
+                        } else {
+                            s.log_copied = None;
+                            s.error = Some("日志复制失败，请检查剪贴板权限".into());
+                        }
+                    });
+                })
                 .w_full()
                 .gap(10.)
                 .child(
@@ -70,7 +85,7 @@ pub(super) fn render(s: &State, t: Theme, dark: bool) -> El {
                         .w(0.)
                         .grow(1.)
                         .min_w(0.)
-                        .wrap(),
+                        .wrap_anywhere(),
                 ),
         );
     }
@@ -84,7 +99,11 @@ pub(super) fn render(s: &State, t: Theme, dark: bool) -> El {
                 .w_full()
                 .center_y()
                 .child(label(
-                    format!("显示 {count} / {} 条", s.logs.len()),
+                    if s.log_copied.is_some_and(|at| at.elapsed().as_millis() < 1800) {
+                        "✓ 已复制日志".to_owned()
+                    } else {
+                        format!("显示 {count} / {} 条", s.logs.len())
+                    },
                     14.,
                     t.text_secondary,
                 ))
